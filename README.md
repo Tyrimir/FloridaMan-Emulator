@@ -48,4 +48,4 @@ The program is `target\release\FloridaMan.exe`.
 
 ## License
 
-GPL-3.0-or-later (see [LICENSE](LICENSE)). Based on LarpCity (github.com/larpcity/larp).
+GPL-3.0-or-later (see [LICENSE](LICENSE)).
