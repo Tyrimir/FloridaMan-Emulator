@@ -2890,7 +2890,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
+            // F10 releases mouse capture cleanly (and re-captures on close); F11 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
@@ -2903,9 +2903,9 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x7A /* VK_F11 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F11)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     if is_captured() {
@@ -3041,7 +3041,7 @@ fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
 }
 
-/// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
+/// `F11` (not F5, which mods' editors open with) temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -4146,6 +4146,17 @@ mod tests {
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
         assert_eq!(vk_name(0x06), "Mouse5");
+    }
+
+    #[test]
+    fn example_controls_ini_leaves_the_variables_their_options() {
+        // A line in controls.ini wins over its variable (`store`), and the
+        // Keyboard + Mouse launchers set LARP_KEYBOARD_DRIVING=1 and
+        // LARP_VEHICLE_AUTO_CENTER=0: a copy of the example must not undo them.
+        let example = parse_ini_text(include_str!("../../../../../docs/controls.example.ini"));
+        for key in ["sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center", "keyboard_driving"] {
+            assert_eq!(example.get(key), None, "{key}");
+        }
     }
 
     #[test]

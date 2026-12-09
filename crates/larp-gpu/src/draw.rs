@@ -1713,10 +1713,20 @@ fn table_constants(
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
         static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        // Once 32 are named, no recording thread takes the lock again.
+        static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
+        let mut named = if NAMED_FULL.load(Ordering::Relaxed) {
+            None
+        } else {
+            Some(NAMED.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        if let Some(named) = named.as_mut()
+            && named.len() < 32
+            && !named.contains(&(address >> 16))
+        {
             named.push(address >> 16);
+            NAMED_FULL.store(named.len() == 32, Ordering::Relaxed);
             tracing::debug!(
                 "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
                  the copy of {start:#x}+{len:#x}",
@@ -1931,6 +1941,10 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// `spans` as the pass reads them, kept until a copy comes or goes or
+    /// an outer end moves ([`Picks::published_spans`]): most passes change
+    /// no span, and rebuilding the list cloned every copy's `Arc`.
+    published: Option<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1963,11 +1977,14 @@ impl Default for Ends {
 }
 
 impl Ends {
-    fn add(&mut self, from: u64, to: u64) {
+    /// One more view of the span; true if it moved the span's ends.
+    fn add(&mut self, from: u64, to: u64) -> bool {
         *self.from.entry(from).or_default() += 1;
         *self.to.entry(to).or_default() += 1;
+        let moved = from < self.lowest || to > self.highest;
         self.lowest = self.lowest.min(from);
         self.highest = self.highest.max(to);
+        moved
     }
 
     /// One view of the span is gone; false once none is left.
@@ -2166,6 +2183,9 @@ impl Picks {
             if let Some(span) = self.spans.get_mut(&key) {
                 if !span.ends.remove(*from, *to) {
                     self.spans.remove(&key);
+                    self.published = None;
+                } else if span.ends.dirty {
+                    self.published = None;
                 }
                 self.views -= 1;
             }
@@ -2187,6 +2207,20 @@ impl Picks {
         Some(was)
     }
 
+    /// The span of every copy the slots' views read, as `(copy, from, to)`.
+    fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]> {
+        if let Some(spans) = &self.published {
+            return spans.clone();
+        }
+        let spans: std::sync::Arc<[_]> = self
+            .spans
+            .values_mut()
+            .filter_map(|span| span.ends.span().map(|(low, high)| (span.shadow.clone(), low, high)))
+            .collect();
+        self.published = Some(spans.clone());
+        spans
+    }
+
     fn put(&mut self, slot: u32, picked: Picked) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
@@ -2196,7 +2230,9 @@ impl Picks {
                 shadow: shadow.clone(),
                 ends: Ends::default(),
             });
-            span.ends.add(*from, *to);
+            if span.ends.add(*from, *to) {
+                self.published = None;
+            }
             self.views += 1;
         }
         let watch = picked.watch;
@@ -4769,13 +4805,7 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-            Vec::with_capacity(picks.spans.len());
-        for span in picks.spans.values_mut() {
-            if let Some((low, high)) = span.ends.span() {
-                spans.push((span.shadow.clone(), low, high));
-            }
-        }
+        let spans = picks.published_spans();
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -4784,22 +4814,12 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
-                    }
-                }
+        for (shadow, from, to) in spans.iter() {
+            // At most one whole refresh a frame, stamped on the copy itself: a
+            // copy made where one let go was (`shadow::let_go_idle`) starts
+            // unstamped, and no global lock is taken.
+            if shadow.unwatched() && !shadow.whole_due(frame) {
+                continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
@@ -5854,30 +5874,29 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
+            && {
+                // Every host list was made a List7 (a List6 too): no cast per dispatch.
+                let l6 = &list.list7;
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| self.program_text("mesh"));
+                #[cfg(feature = "diagnostics")]
+                self.draw_bytes(list, None);
+                #[cfg(feature = "diagnostics")]
+                let cells = self.cells_before(list);
+                #[cfg(feature = "diagnostics")]
+                let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                // SAFETY: an open list with everything set.
+                unsafe { l6.DispatchMesh(x, 1, 1) };
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                true
             };
         self.queried(list, ran);
         if !ran {

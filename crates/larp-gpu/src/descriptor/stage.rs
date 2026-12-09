@@ -288,7 +288,76 @@ pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    /// The memory its views lie in, so [`changed`] skips the set without
+    /// its lock (and while `shadow`'s buffers are held) when none can meet.
+    filter: RangeFilter,
     inner: Mutex<SetInner>,
+}
+
+/// Where a [`FrameSet`]'s views lie: their lowest and highest address, and
+/// a 256-bit bloom of their 64 KiB blocks (a view of more than 8 blocks
+/// makes it answer by the bounds alone). Only ever grows, written before a
+/// view joins the set, so it never says no for a view the set holds.
+struct RangeFilter {
+    min: AtomicU64,
+    max: AtomicU64,
+    bloom: [AtomicU64; 4],
+    wide: AtomicBool,
+}
+
+impl RangeFilter {
+    const BLOCK_SHIFT: u32 = 16;
+    const BLOOM_MAX_BLOCKS: u64 = 8;
+    const QUERY_MAX_BLOCKS: u64 = 64;
+
+    const fn new() -> Self {
+        Self { min: AtomicU64::new(u64::MAX), max: AtomicU64::new(0), bloom: [const { AtomicU64::new(0) }; 4], wide: AtomicBool::new(false) }
+    }
+
+    fn block_bit(block: u64) -> (usize, u64) {
+        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        ((h >> 6) as usize, 1u64 << (h & 63))
+    }
+
+    fn record(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        if start < self.min.load(SeqCst) {
+            self.min.fetch_min(start, SeqCst);
+        }
+        if end > self.max.load(SeqCst) {
+            self.max.fetch_max(end, SeqCst);
+        }
+        let (first, last) = (start >> Self::BLOCK_SHIFT, (end - 1) >> Self::BLOCK_SHIFT);
+        if last - first >= Self::BLOOM_MAX_BLOCKS {
+            self.wide.store(true, SeqCst);
+            return;
+        }
+        for b in first..=last {
+            let (word, bit) = Self::block_bit(b);
+            if self.bloom[word].load(SeqCst) & bit == 0 {
+                self.bloom[word].fetch_or(bit, SeqCst);
+            }
+        }
+    }
+
+    fn may_meet(&self, start: u64, end: u64) -> bool {
+        if end <= start || self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
+            return false;
+        }
+        if self.wide.load(SeqCst) {
+            return true;
+        }
+        let (first, last) = (start >> Self::BLOCK_SHIFT, (end - 1) >> Self::BLOCK_SHIFT);
+        if last - first >= Self::QUERY_MAX_BLOCKS {
+            return true;
+        }
+        (first..=last).any(|b| {
+            let (word, bit) = Self::block_bit(b);
+            self.bloom[word].load(SeqCst) & bit != 0
+        })
+    }
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for FrameSet {}
@@ -319,7 +388,7 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), filter: RangeFilter::new(), inner: Mutex::default() });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -344,6 +413,7 @@ impl FrameSet {
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
+        self.filter.record(framed.range.0, framed.range.1);
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -666,6 +736,9 @@ pub(crate) fn changed(start: u64, end: u64) {
     let sets: Vec<Arc<FrameSet>> =
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for set in sets {
+        if !set.filter.may_meet(start, end) {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
@@ -2631,6 +2704,28 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_range_filter_never_says_no_for_a_view_it_holds() {
+        let filter = RangeFilter::new();
+        assert!(!filter.may_meet(0, u64::MAX));
+        let recorded = [(0x10_0000u64, 0x10_0400u64), (0x20_F000, 0x22_1000), (0x50_0000, 0x57_FFFF)];
+        for &(a, b) in &recorded {
+            filter.record(a, b);
+        }
+        assert!(!filter.may_meet(0x0F_0000, 0x10_0000));
+        assert!(!filter.may_meet(0x57_FFFF, 0x60_0000));
+        for &(a, b) in &recorded {
+            assert!(filter.may_meet(a, b));
+            assert!(filter.may_meet(a.saturating_sub(16), a + 1));
+            assert!(filter.may_meet(b - 1, b + 16));
+        }
+        let rejected = (0x30u64..0x4F).filter(|&b| !filter.may_meet(b << 16, (b + 1) << 16)).count();
+        assert!(rejected > 20, "the bloom should rule out most empty blocks between views, ruled out {rejected}");
+        filter.record(0x80_0000, 0x90_0000);
+        assert!(filter.may_meet(0x85_0000, 0x85_0100));
+        assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
+    }
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         let view = View::Constant(0, 256);

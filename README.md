@@ -13,9 +13,11 @@ No game files are included. You need your own unpacked copy of the game.
 ## Requirements
 
 - Windows 10 or 11, 64-bit
-- An NVIDIA RTX graphics card (12 GB+ VRAM recommended) with a recent driver
+- An NVIDIA RTX graphics card (12 GB+ VRAM recommended) with the latest NVIDIA driver
 - 32 GB of RAM recommended
 - Your own unpacked Xbox Series X|S game folder
+
+> **Update your NVIDIA driver first.** Older drivers cause ghosting, smearing and other graphical problems. Install the latest Game Ready driver from NVIDIA (or the NVIDIA app) before playing, then run the shader heap fix below again.
 
 ## Install
 

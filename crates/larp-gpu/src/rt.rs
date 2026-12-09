@@ -2107,6 +2107,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let mut sorted_scratches = scratches.clone();
+    sorted_scratches.sort_unstable();
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -2129,7 +2131,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &sorted_scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2150,6 +2152,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
+/// The scratch from `at` up to the next scratch address in `sorted` above it, at most `left`:
+/// one binary search instead of a scan of the whole batch (up to 4,096 builds) per build.
+fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
+    let after = sorted.partition_point(|&address| address <= at);
+    sorted.get(after).map_or(left, |&next| (next - at).min(left))
+}
+
+/// `all` is the batch's scratch addresses, sorted.
 fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
@@ -2170,7 +2180,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = scratch_range(all, at, left);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2988,6 +2998,18 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
     }
     *cursor += 1;
     Some(item)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    #[test]
+    fn a_scratch_ends_at_the_next_address_above_it_or_at_the_buffer_end() {
+        let sorted = [0x1000, 0x1000, 0x1100, 0x4000];
+        assert_eq!(super::scratch_range(&sorted, 0x1000, 0x1000), 0x100);
+        assert_eq!(super::scratch_range(&sorted, 0x1100, 0x200), 0x200);
+        assert_eq!(super::scratch_range(&sorted, 0x1100, 0x8000), 0x2f00);
+        assert_eq!(super::scratch_range(&sorted, 0x5000, 0x800), 0x800);
+    }
 }
 
 #[cfg(test)]
