@@ -112,12 +112,51 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
 
 /// The printable name that ends at `nul` and follows its length byte.
 fn name_before(file: &[u8], nul: usize) -> Option<&str> {
+    // A byte >= 0x80 is name content (a multi-byte UTF-8 character), not a
+    // separator, so it does not end the run: only an ASCII control byte does.
     let run = file[..nul]
         .iter()
-        .rposition(|b| !b.is_ascii_graphic())
+        .rposition(|&b| !b.is_ascii_graphic() && b < 0x80)
         .map_or(0, |p| p + 1);
     // From 32 characters on, the length byte is printable too.
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MARKER, records};
+
+    /// A record whose name is `name`, laid out as the header documents:
+    /// `u8 name length (with NUL), name, NUL, u8 kind, u32 n, marker, u32 n,
+    /// u32 unpacked size`.
+    fn file_with(name: &[u8]) -> Vec<u8> {
+        let n: u32 = 12;
+        let mut file = Vec::new();
+        file.push((name.len() + 1) as u8);
+        file.extend_from_slice(name);
+        file.push(0); // the NUL the length byte counts
+        file.push(0x32); // kind
+        file.extend_from_slice(&n.to_le_bytes());
+        file.extend_from_slice(&MARKER);
+        file.extend_from_slice(&n.to_le_bytes());
+        file.extend_from_slice(&n.to_le_bytes()); // unpacked size
+        file
+    }
+
+    #[test]
+    fn a_plain_name_is_read() {
+        let file = file_with(b"PS_A_1");
+        assert_eq!(records(&file).next().unwrap().name, Some("PS_A_1"));
+    }
+
+    #[test]
+    fn a_name_holding_a_non_ascii_byte_is_read() {
+        // The name holds a multi-byte UTF-8 character, so a byte >= 0x80 sits
+        // inside the name region, ahead of the length byte's own run.
+        let name = "PS_Ünïcode_1".as_bytes();
+        let file = file_with(name);
+        assert_eq!(records(&file).next().unwrap().name, Some("PS_Ünïcode_1"));
+    }
 }

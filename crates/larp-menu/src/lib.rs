@@ -35,7 +35,7 @@ pub mod overlay;
 pub mod paint;
 pub mod png;
 #[cfg(windows)]
-mod poll;
+pub mod poll;
 pub mod tree;
 
 pub use app::{

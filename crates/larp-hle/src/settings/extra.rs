@@ -6,7 +6,6 @@
 //! shader heap (read at the start, set by `larp nv-profile` as
 //! Administrator).
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::State;
@@ -205,30 +204,9 @@ pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside FloridaMan.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
-}
-
+/// `key`'s value in the `controls.ini` the mouse code keeps (`gameinput::mouse`, which writes it too).
 fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
+    controls_value_at(&crate::modules::gameinput::mouse::controls_path(), key)
 }
 
 /// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
@@ -242,44 +220,6 @@ fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
 /// byte order mark skipped.
 fn controls_value_in(text: &str, key: &str) -> Option<String> {
     crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
-}
-
-/// `key = to` in `controls.ini`, its other lines kept.
-fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
-}
-
-/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
-/// (UTF-16 or a code page too). A file that is there but cannot be read is
-/// left as it is: written from nothing, it would lose every other line.
-fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => crate::modules::gameinput::mouse::decode_controls(&bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
-            return Err(e);
-        }
-    };
-    let mut found = false;
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            // (A byte order mark before the first key is kept, not taken as part of it.)
-            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
-                found = true;
-                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
-                format!("{bom}{key} = {to}")
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        out.push(format!("{key} = {to}"));
-    }
-    std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
 /// The index of a start option's value as kept (0, the default, when not kept).
@@ -296,21 +236,23 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    // (A number the mouse code wrote is `2.00` where the row says `2`.)
+    let same = |v: &str, k: &str| v == k || v.parse::<f32>().ok().zip(k.parse::<f32>().ok()).is_some_and(|(a, b)| a == b);
+    kept.and_then(|k| o.values.iter().position(|(v, _)| same(v, &k))).unwrap_or_else(|| default_of(o))
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
+pub(super) fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
-/// Whether what goes first (the environment, the command line) fixes the option.
+/// Whether the command line fixes the option for this run. A variable of the environment does not: it is a
+/// default, and the value picked here (kept in the menu's file) goes over it at the next start (`larp run`).
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
-        None => false,
+        _ => false,
     }
 }
 
@@ -334,8 +276,22 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
+        // Through the mouse code, which holds the file and writes it whole and safely: a second writer's
+        // change was written over by its next save, and took effect only at the next start.
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
+            use crate::modules::gameinput::mouse;
+            let saved = match o.key {
+                "sensitivity" => value.parse().map_err(|e: std::num::ParseFloatError| e.to_string()).and_then(mouse::set_sensitivity),
+                "invert_y" => mouse::set_invert_y(value == "1"),
+                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+                "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(match value {
+                    "auto" => mouse::AutoCenterMode::Auto,
+                    "0" => mouse::AutoCenterMode::Off,
+                    _ => mouse::AutoCenterMode::On,
+                }),
+                other => Err(format!("no setter for {other}")),
+            };
+            if let Err(e) = saved {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
@@ -425,11 +381,7 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         .iter()
         .filter_map(|&(key, value)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
-            let opt = &s.opts[index];
-            if opt.env.is_some() {
-                return None;
-            }
-            Some((index, key, super::parse(opt.def, value)?))
+            Some((index, key, super::parse(s.opts[index].def, value)?))
         })
         .collect();
 
@@ -606,27 +558,6 @@ mod tests {
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
     }
 
-    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
-    /// changes its line and keeps the others, instead of writing a file of
-    /// that one line.
-    #[test]
-    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(&path, bytes).expect("the file written");
-        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            after,
-            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
-        );
-    }
-
     /// A start option's row reads a UTF-16 controls.ini, and a first key
     /// after a UTF-8 byte order mark, as the game does: the value in the
     /// file, not the default.
@@ -644,37 +575,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(from_wide.as_deref(), Some("2"));
         assert_eq!(from_bom.as_deref(), Some("1.5"));
-    }
-
-    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
-    /// order mark is changed in place, not written a second time at the end.
-    #[test]
-    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
-        set_controls_value_at(&path, "sensitivity", "3").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
-    }
-
-    /// A missing controls.ini is made with the one line; one that is there
-    /// but cannot be read (here a folder by that name) is not written over.
-    #[test]
-    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-unread-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
-        let missing = dir.join("missing.ini");
-        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
-        let made = std::fs::read_to_string(&missing).unwrap_or_default();
-        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
-        let still_a_folder = dir.join("folder.ini").is_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(made, "keyboard_driving = 1\r\n");
-        assert!(refused.is_err());
-        assert!(still_a_folder);
     }
 
     #[test]

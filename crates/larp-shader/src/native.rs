@@ -675,7 +675,11 @@ fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
             mask: e[2] & 0xf,
             vgpr: e[3],
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // An input's four channels are `vgpr` to `vgpr + 3` (`crate::io`): past v255 they would wrap to v0.
+    if inputs.iter().any(|i| i.vgpr > u8::MAX - 3) {
+        return Err(Malformed("vertex input past the last VGPR"));
+    }
     let outputs = semantics(data, VS_OUTPUTS, 6, VS_OUTPUT_COUNT)?
         .as_chunks::<6>()
         .0
@@ -719,4 +723,24 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod vs_io_tests {
+    use super::*;
+
+    /// Vertex stage data with one input of all four channels at `vgpr` and no outputs.
+    fn stage(vgpr: u8) -> Vec<u8> {
+        let mut data = vec![0u8; VS_OUTPUT_COUNT + 4];
+        data[VS_INPUT_COUNT..VS_INPUT_COUNT + 4].copy_from_slice(&1u32.to_le_bytes());
+        data[VS_INPUTS + 2] = 0xf;
+        data[VS_INPUTS + 3] = vgpr;
+        data
+    }
+
+    #[test]
+    fn a_vertex_input_whose_channels_pass_v255_is_malformed() {
+        assert!(vs_io(&stage(252)).is_ok());
+        assert!(matches!(vs_io(&stage(253)), Err(Malformed(_))));
+    }
 }

@@ -955,10 +955,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
     ];
+    // The menu's value goes over the environment's: a launcher's variable is a default, not a lock.
     for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
-            continue;
-        }
         if let Some(to) = value(key).as_deref().and_then(to) {
             // SAFETY: at the start, before any thread of ours reads the environment.
             unsafe { std::env::set_var(var, to) };

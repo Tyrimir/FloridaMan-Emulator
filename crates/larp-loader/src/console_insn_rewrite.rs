@@ -27,6 +27,16 @@ use larp_pe::ImageInfo;
 
 /// Cache-line size zeroed by `clzero`.
 const LINE: u64 = 64;
+
+/// The near block of stubs, `[start, end)`, once one is made. No unwind data
+/// covers it, and a stub reached by a jump has no return address at `rsp`.
+static STUBS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+/// Whether `rip` is in a rewrite stub: a stack walk stops there
+/// (`crate::crash::unwind_into`), as what it read next would be any word.
+pub(crate) fn in_stubs(rip: u64) -> bool {
+    STUBS.get().is_some_and(|&(start, end)| (start..end).contains(&rip))
+}
 /// Executable section flag (`IMAGE_SCN_MEM_EXECUTE`).
 #[cfg(all(windows, target_arch = "x86_64"))]
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -511,6 +521,7 @@ pub(crate) unsafe fn patch_image(base: usize, info: &ImageInfo) -> PatchReport {
         }
         // SAFETY: flushing our newly populated executable stub block.
         unsafe { FlushInstructionCache(GetCurrentProcess(), page.cast(), stub_cursor) };
+        let _ = STUBS.set((page as usize as u64, (page as usize + stub_alloc_len) as u64));
     }
 
     for (start, len, writes) in &section_writes {

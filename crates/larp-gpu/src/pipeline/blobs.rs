@@ -206,11 +206,58 @@ fn store() -> Option<&'static Store> {
         let store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            if native.is_some() {
+                remove_other_drivers(entries.clone());
+            }
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
     }))
+}
+
+/// The folders beside `entries` (`blobs-windows-v1-{adapter}-{driver}-{mode}`) of the same adapter and mode
+/// but another driver. That driver's blobs are refused (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), so such a
+/// folder only takes disk: some 5 GB each, one more at every driver update.
+fn other_drivers(entries: &Path) -> Vec<PathBuf> {
+    let (Some(root), Some(name)) = (entries.parent(), entries.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let Some((adapter, mode)) = name.rsplit_once('-').and_then(|(head, mode)| Some((head.rsplit_once('-')?.0, mode)))
+    else {
+        return Vec::new();
+    };
+    let Ok(folders) = std::fs::read_dir(root) else { return Vec::new() };
+    folders
+        .filter_map(Result::ok)
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|f| f.path())
+        .filter(|path| {
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|other| {
+                other != name
+                    && other
+                        .strip_prefix(adapter)
+                        .and_then(|rest| rest.strip_prefix('-')?.strip_suffix(mode)?.strip_suffix('-'))
+                        .is_some_and(|driver| driver.len() == 16 && driver.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        })
+        .collect()
+}
+
+/// Deletes [`other_drivers`] on a thread of its own, so a start does not wait for the disk.
+fn remove_other_drivers(entries: PathBuf) {
+    let spawned = std::thread::Builder::new().name("larp-blobs-prune".into()).spawn(move || {
+        crate::host::set_thread_priority(-1);
+        for folder in other_drivers(&entries) {
+            match std::fs::remove_dir_all(&folder) {
+                Ok(()) => tracing::info!(folder = %folder.display(), "pipeline blobs: removed another driver's blobs"),
+                Err(e) => tracing::warn!(folder = %folder.display(), "pipeline blobs: another driver's blobs not removed: {e}"),
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("pipeline blobs: no thread to remove other drivers' blobs: {e}");
+    }
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there
@@ -234,6 +281,29 @@ fn blobs_on() -> bool {
 /// other value keeps them.
 fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Builds a byte slice from a raw blob pointer/length pair, returning empty on null/zero.
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
+/// readable, initialized bytes valid for `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+/// Extracts `blob`'s host bytes, returning empty when pointer or length is null/zero.
+///
+/// # Safety
+/// `blob` must be a live COM blob returned by `GetCachedBlob()`.
+unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
+    // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield an empty slice.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -266,8 +336,7 @@ fn vkd3d_host() -> Option<&'static str> {
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { blob_bytes(&blob) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -833,13 +902,8 @@ fn pipeline_in<T>(
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
-    }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+    // SAFETY: the blob's own bytes, alive until it is released.
+    Ok(Arc::from(unsafe { blob_bytes(&blob) }))
 }
 
 /// What the writer is given.

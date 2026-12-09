@@ -9,6 +9,8 @@ use crate::model::Input;
 /// Virtual keys.
 pub const VK_BACK: u8 = 0x08;
 pub const VK_RETURN: u8 = 0x0D;
+pub const VK_PRIOR: u8 = 0x21;
+pub const VK_NEXT: u8 = 0x22;
 pub const VK_LEFT: u8 = 0x25;
 pub const VK_UP: u8 = 0x26;
 pub const VK_RIGHT: u8 = 0x27;
@@ -26,9 +28,10 @@ pub const VK_MENU: u8 = 0x12;
 /// The keys the menu reads, and what each asks: F4 opens and closes; the
 /// arrows, the number pad's 8, 2, 4, 6 or I, K, J, L (the keys the d-pad is
 /// usually bound to, `controls.ini`) move; Enter or 5 selects; Backspace or
-/// 0 goes back; Alt with W, S, A, D moves too ([`needs_alt`]). While it is
-/// open the title sees none of them.
-pub const KEYS: [(u8, Input); 21] = [
+/// 0 goes back; Page Up and Page Down jump ten; Alt with W, S, A, D moves too
+/// ([`needs_alt`]). While it is open the title sees none of them, but for W, S,
+/// A and D without Alt: those still walk ([`Withheld`]).
+pub const KEYS: [(u8, Input); 23] = [
     (VK_F4, Input::Toggle),
     (VK_UP, Input::Up),
     (VK_NUMPAD8, Input::Up),
@@ -50,6 +53,8 @@ pub const KEYS: [(u8, Input); 21] = [
     (b'S', Input::Down),
     (b'A', Input::Left),
     (b'D', Input::Right),
+    (VK_PRIOR, Input::PageUp),
+    (VK_NEXT, Input::PageDown),
 ];
 
 /// Keys that move the menu only with Alt held (alone they are the title's
@@ -81,10 +86,10 @@ const TOGGLE_GAP: Duration = Duration::from_millis(200);
 
 /// What is held: keyboard keys and pad buttons, as [`Input`]s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Held(u8);
+pub struct Held(u16);
 
 impl Held {
-    fn bit(input: Input) -> u8 {
+    fn bit(input: Input) -> u16 {
         1 << match input {
             Input::Toggle => 0,
             Input::Up => 1,
@@ -93,6 +98,8 @@ impl Held {
             Input::Right => 4,
             Input::Select => 5,
             Input::Back => 6,
+            Input::PageUp => 7,
+            Input::PageDown => 8,
         }
     }
 
@@ -142,7 +149,7 @@ impl Held {
     }
 }
 
-const ALL: [Input; 7] = [
+const ALL: [Input; 9] = [
     Input::Toggle,
     Input::Up,
     Input::Down,
@@ -150,10 +157,12 @@ const ALL: [Input; 7] = [
     Input::Right,
     Input::Select,
     Input::Back,
+    Input::PageUp,
+    Input::PageDown,
 ];
 
 fn repeats(input: Input) -> bool {
-    matches!(input, Input::Up | Input::Down | Input::Left | Input::Right)
+    matches!(input, Input::Up | Input::Down | Input::Left | Input::Right | Input::PageUp | Input::PageDown)
 }
 
 /// Turns what is held, sampled over time, into presses.
@@ -161,7 +170,7 @@ fn repeats(input: Input) -> bool {
 pub struct Keys {
     held: Held,
     /// When each input went down and when it last fired.
-    since: [Option<(Instant, Instant)>; 7],
+    since: [Option<(Instant, Instant)>; 9],
     last_toggle: Option<Instant>,
 }
 
@@ -211,9 +220,12 @@ impl Keys {
     }
 }
 
-/// Which keys the title must not see: all of the menu's while it is open,
-/// and after it closes those still held from then until they are let go
-/// (the Enter or Backspace that closed it does not reach the title).
+/// Which keys the title must not see: all of the menu's while it is open
+/// (W, S, A and D only while Alt is held: alone they walk, menu or not), and
+/// after it closes those still held from then until they are let go (the
+/// Enter or Backspace that closed it does not reach the title). A key withheld
+/// stays withheld until let go, so a W pressed with Alt does not walk when Alt
+/// is let go first.
 #[derive(Debug, Default)]
 pub struct Withheld {
     mask: u32,
@@ -227,8 +239,12 @@ impl Withheld {
             .enumerate()
             .filter(|(_, (vk, _))| down(*vk))
             .fold(0u32, |m, (i, _)| m | 1 << i);
+        let alt = down(VK_MENU);
         self.mask = if open {
-            (1u32 << KEYS.len()) - 1
+            KEYS.iter()
+                .enumerate()
+                .filter(|&(i, &(vk, _))| !needs_alt(vk) || (down(vk) && (alt || self.mask & 1 << i != 0)))
+                .fold(0u32, |m, (i, _)| m | 1 << i)
         } else {
             self.mask & held
         };
@@ -314,13 +330,27 @@ mod tests {
     }
 
     #[test]
+    fn wasd_walk_while_the_menu_is_open_unless_alt_is_held() {
+        let mut w = Withheld::default();
+        // W alone: the title walks.
+        assert!(!withheld(w.update(true, |vk| vk == b'W'), b'W'));
+        // Alt with W: the menu's.
+        let m = w.update(true, |vk| vk == b'W' || vk == VK_MENU);
+        assert!(withheld(m, b'W') && !withheld(m, b'S'));
+        // Alt let go first, W still down: still the menu's until W is let go.
+        assert!(withheld(w.update(true, |vk| vk == b'W'), b'W'));
+        assert!(!withheld(w.update(true, |_| false), b'W'));
+        assert!(!withheld(w.update(true, |vk| vk == b'W'), b'W'));
+    }
+
+    #[test]
     fn keys_stay_withheld_until_let_go_after_closing() {
 
         let mut w = Withheld::default();
         let enter = |vk: u8| vk == VK_RETURN;
         let m = w.update(true, enter);
         assert!(withheld(m, VK_UP) && withheld(m, VK_RETURN) && withheld(m, VK_F4));
-        assert!(withheld(m, b'W') && !withheld(m, b'Q'));
+        assert!(!withheld(m, b'W') && !withheld(m, b'Q'));
         // Closed with Enter still down: only Enter stays withheld.
         let m = w.update(false, enter);
         assert!(withheld(m, VK_RETURN) && !withheld(m, VK_UP));

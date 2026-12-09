@@ -199,11 +199,32 @@ static CURRENT: Mutex<Current> = Mutex::new(Current {
 });
 static PAINTER: Mutex<Option<Painter>> = Mutex::new(None);
 
+/// Who draws on the overlay: each keeps its own list, and the overlay shows them all.
+#[derive(Clone, Copy)]
+pub enum Source {
+    /// The Lua mods ([`publish`]).
+    Mods = 0,
+    /// The trainer's own drawing (ESP, crosshair, speedometer).
+    Trainer = 1,
+}
+
+static LISTS: Mutex<[Vec<Cmd>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
 /// Sets what the overlay shows from the next present on: `cmds` (an empty
 /// list: nothing). Called by the mods' thread once a frame, and only paints
 /// when the list or the picture's height changed.
 pub fn publish(cmds: &[Cmd]) {
-    publish_with(cmds, height(), || system_fonts());
+    publish_from(Source::Mods, cmds);
+}
+
+/// [`publish`] for one [`Source`]: its list replaces its last, the others' are kept.
+pub fn publish_from(source: Source, cmds: &[Cmd]) {
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if lists[source as usize] != cmds {
+        lists[source as usize] = cmds.to_vec();
+    }
+    let all: Vec<Cmd> = lists.iter().flatten().cloned().collect();
+    publish_with(&all, height(), || system_fonts());
 }
 
 fn publish_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {

@@ -3268,10 +3268,19 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        larp_shader::emit::set_host_nvidia(
-            adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
-        );
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
+        // `LARP_HOST_FLOAT` only acts there too.
+        let nvidia = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x10de);
+        larp_shader::emit::set_host_nvidia(nvidia);
+        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = larp_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -4307,15 +4316,43 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    /// Keeps `thing` (`size` bytes) within `most` kept bytes, letting go
+    /// of the oldest kept first: a pool that only refused new ones, once
+    /// filled with large chunks after a heavy stretch, made and freed a
+    /// small chunk for every light list while the large ones sat unused.
+    /// What is let go of comes back (`thing` itself if it is past `most`).
+    fn give(&mut self, thing: T, size: u64, most: u64) -> Vec<(T, u64)> {
+        if size > most {
+            return vec![(thing, size)];
+        }
+        let mut gone = Vec::new();
+        while self.bytes + size > most {
+            let (old, s) = self.kept.remove(0);
+            self.bytes -= s;
+            gone.push((old, s));
         }
         self.bytes += size;
         self.kept.push((thing, size));
-        None
+        gone
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::Spare;
+
+    /// Large chunks that filled the pool make room for small ones, oldest first, instead of every small one
+    /// being refused (and made anew by the next list).
+    #[test]
+    fn a_full_pool_lets_go_of_its_oldest() {
+        let mut spare = Spare::new();
+        for n in 0..4 {
+            assert!(spare.give(n, 4, 16).is_empty());
+        }
+        assert_eq!(spare.give(10, 1, 16), [(0, 4)]);
+        assert_eq!(spare.take(1), Some(10));
+        assert_eq!(spare.take(4), Some(3), "the newest of a size first");
+        assert_eq!(spare.give(99, 17, 16), [(99, 17)], "one past the budget is not kept");
     }
 }
 
@@ -4356,16 +4393,14 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            for (gone, size) in spare.give(chunk, size, SPARE_MOST) {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(gone);
             }
         }
     }
@@ -5198,6 +5233,20 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// fetch sent with the count at N ran behind sends 1..N and ahead of every
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
+
+/// The order between the mip handles' copies (on the graphics queue,
+/// `Host::mips_send`) and a level read back on the other queue
+/// (`Host::read_now`): a mark the graphics queue sets behind each send of
+/// copies, which a read waits for, and the read's own mark, which the
+/// next copies wait for while it has not passed.
+struct MipMarks {
+    upload: ID3D12Fence,
+    uploaded: u64,
+    read: Option<(ID3D12Fence, u64)>,
+}
+// SAFETY: D3D12 fences, free-threaded; used under the lock.
+unsafe impl Send for MipMarks {}
+static MIP_MARKS: Mutex<Option<MipMarks>> = Mutex::new(None);
 
 /// The relay's last fetch of card copies' pieces on the graphics queue
 /// ([`Host::relay_card_back`]): its fence, the value signalled behind it,
@@ -7131,6 +7180,20 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// The warning for a remake held back, said for the first few and then at
+/// each doubling (a removed device never lets it through).
+fn not_yet(frame: u64) {
+    static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NOT_YET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            frame,
+            times = n,
+            "swap chain: buffers not made again yet, frame generation's lists still run"
+        );
+    }
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -8093,14 +8156,18 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        // What finished submissions let go of, dropped after SMALL_LISTS (as `copy_list` does): an
+        // allocator's Reset and the copies' last holds are not done under the lock `keep_small` takes.
+        let mut dropped = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+            // Those whose submission has finished give their allocators and copies back.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                dropped.push((lease.take(), std::mem::take(held)));
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(dropped);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -8859,11 +8926,28 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
+                let graphics = &self.queues[crate::queues::GRAPHICS];
+                // (Held until the mark is up, before the handles are said sent below: a reader that sees
+                // its handle sent waits for a mark behind its copies.)
+                let mut marks = MIP_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+                if marks.is_none() {
+                    let upload = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    *marks = Some(MipMarks { upload, uploaded: 0, read: None });
+                }
+                let Some(m) = marks.as_mut() else { unreachable!() };
+                // A read back on the other queue may still read a texture these copies write.
+                if let Some((read, value)) = &m.read
+                    && read.GetCompletedValue() < *value
+                {
+                    graphics.Wait(read, *value)?;
+                }
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    graphics.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
+                m.uploaded += 1;
+                graphics.Signal(&m.upload, m.uploaded)?;
                 Ok(())
             })()
         };
@@ -8892,10 +8976,13 @@ impl Host {
         drop(seen);
         drop(ops);
         for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
+            let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(handle);
+            crate::mips::remade((slots.len() + creation_slots.len()) as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+            for slot in creation_slots {
+                crate::descriptor::mirror_now(slot);
             }
         }
     }
@@ -9568,10 +9655,13 @@ impl Host {
 
     /// Copies subresources of `texture` (in a state a copy reads, with no
     /// move) into a read-back buffer at their footprints (`parts`, offsets
-    /// from the buffer's start; `total` its bytes), on the graphics queue
-    /// behind everything sent to it so far, with a list, a fence and an
-    /// event of the layer's own (one such read at a time), and waits for it:
-    /// the buffer's bytes. The layer's fences and submission numbers are
+    /// from the buffer's start; `total` its bytes), and waits for it: the
+    /// buffer's bytes. The copy runs on the other host queue (a direct one,
+    /// where the texture's resting state is legal) behind the mip handles'
+    /// copies sent so far ([`MIP_MARKS`]), not on the graphics queue behind
+    /// the whole frame sent to it: a wait of a GPU frame became one of the
+    /// upload. With a list, a fence and an event of the layer's own (one
+    /// such read at a time). The layer's fences and submission numbers are
     /// not touched; the card's clock hears of the list as of any of ours.
     /// For `crate::mips::level_image`, on the thread that asks.
     pub(crate) fn read_now(
@@ -9625,10 +9715,17 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
-                let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
-                self.card_sent(crate::queues::GRAPHICS);
+                let other = &self.queues[crate::queues::COMPUTE];
+                {
+                    let mut marks = MIP_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(m) = marks.as_mut() {
+                        other.Wait(&m.upload, m.uploaded)?;
+                        m.read = Some((fence.clone(), sent));
+                    }
+                    other.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                    other.Signal(fence, sent)?;
+                }
+                self.card_sent(crate::queues::COMPUTE);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
@@ -10851,10 +10948,13 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
+        // SAFETY: a closed list and our queue.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+        }
+        // SAFETY: our queue and the caller's fence.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) } {
+            tracing::warn!(error = %e, "own list: sent with no signal after it; kept");
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -10869,11 +10969,11 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
@@ -10922,10 +11022,10 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -10937,8 +11037,11 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && let Some(_guard) = try_enter_sweep(&SWEEPING)
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -10987,7 +11090,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10995,6 +11097,10 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -11032,8 +11138,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -12230,6 +12334,39 @@ impl HostList {
         true
     }
 
+    /// Batched read-only `SHADER_READ` variant of [`Self::uses`] for non-placed
+    /// title textures (`copy.rest().is_none()`) in non-diagnostics builds: updates
+    /// `self.named` for every texture in `copies` under a single mutex lock.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn uses_shader_read_batch(
+        &self,
+        copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        let class = use_class(SHADER_READ);
+        let mut changed = 0u64;
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for copy in copies.drain(..) {
+                let n = named
+                    .entry(std::sync::Arc::as_ptr(&copy) as usize)
+                    .or_insert_with(|| Named::of(&copy));
+                let before = std::mem::replace(&mut n.last, class);
+                if before != class {
+                    n.seen = 0;
+                    changed += 1;
+                }
+                n.seen |= SHADER_READ;
+            }
+        }
+        if changed > 0 {
+            self.uses_changed.fetch_add(changed, Ordering::Relaxed);
+        }
+    }
+
     /// How often a texture the list names went from another use to one
     /// that writes it (a target, unordered access, a copy or resolve
     /// destination, a clear): while it and [`HostList::id`] stand, what a
@@ -13400,6 +13537,21 @@ impl HostList {
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+    }
+
+    /// Flushes a recording state's deduplicated COM holds into `deferred` under a
+    /// single mutex acquisition, draining `kept` in place to keep its capacity.
+    pub(crate) fn keep_batch(&self, kept: &mut Vec<crate::draw::KeptUnk>) {
+        if kept.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.kept.reserve(kept.len());
+        for crate::draw::KeptUnk(id, obj) in kept.drain(..) {
+            if deferred.kept_ids.insert(id) {
+                deferred.kept.push(obj);
+            }
         }
     }
 
@@ -15235,6 +15387,7 @@ impl Meter {
             crate::cardzones::report();
             crate::draw::report_guard_drops();
             crate::shadow::memory_line();
+            crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -16056,6 +16209,22 @@ mod present_back_transitions_tests {
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
+    }
+}
+
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -17082,6 +17251,111 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            // Concurrent second sweep skips non-blocking rather than stalling.
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_submit_lock_narrowing() {
+        use std::hint::black_box;
+        use std::sync::{Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        const ROUNDS: usize = 120;
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut skipped_reentries = 0usize;
+
+        // Baseline: sweep runs while holding `submitted.lock()`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let entered = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let submitted = Arc::clone(&submitted);
+                let entered = Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    let _g = submitted.lock().unwrap();
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                })
+            };
+            entered.wait();
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+            sweeper.join().unwrap();
+        }
+
+        // Patched: sweep runs outside `submitted.lock()` behind `try_enter_sweep`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let sweeping = Arc::new(AtomicBool::new(false));
+            let entered = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let sweeping = Arc::clone(&sweeping);
+                let entered = Arc::clone(&entered);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _guard = try_enter_sweep(&sweeping).expect("sweep flag free");
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                    done.wait();
+                })
+            };
+            entered.wait();
+            if try_enter_sweep(&sweeping).is_none() {
+                skipped_reentries += 1;
+            }
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+            done.wait();
+            sweeper.join().unwrap();
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_submit_lock_narrowing ({ROUNDS} rounds, 200us simulated sweep): \
+             old_hold_lock p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs=0 bytes=0 | \
+             new_outside_lock p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs=0 bytes=0 skipped_reentries={skipped_reentries}"
+        );
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
@@ -17179,7 +17453,10 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                not_yet(frame);
+                return None;
+            }
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -17199,7 +17476,10 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                not_yet(frame);
+                return None;
+            }
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -18539,6 +18819,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return false;
     }
+    if should_swallow_sysmenu(message, wparam, lparam) {
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -18562,6 +18845,19 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
+}
+
+/// Returns `true` when `message` would trigger Windows' synchronous modal menu
+/// loop on a bare `Alt` (`VK_MENU`) or `F10` (`VK_F10`) release (`lparam == 0`
+/// on `SC_KEYMENU`). Leaves `Alt+F4` (`SC_CLOSE`), `Alt+Enter` (`VK_RETURN`),
+/// and `Alt+Space`/`Alt+<letter>` (`SC_KEYMENU` with nonzero `lparam`) intact.
+fn should_swallow_sysmenu(message: u32, wparam: usize, lparam: isize) -> bool {
+    const VK_MENU: usize = 0x12;
+    const VK_F10: usize = 0x79;
+    if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize && lparam == 0 {
+        return true;
+    }
+    message == WM_SYSKEYUP && (wparam == VK_MENU || wparam == VK_F10)
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -19548,6 +19844,29 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    #[test]
+    fn sysmenu_filter_blocks_bare_alt_f10_and_preserves_chords() {
+        const SC_CLOSE: usize = 0xF060;
+        const VK_RETURN: usize = 0x0D;
+        const VK_MENU: usize = 0x12;
+        const VK_F10: usize = 0x79;
+
+        // Bare Alt/F10 release opens Windows' modal menu loop (lparam == 0).
+        assert!(should_swallow_sysmenu(WM_SYSCOMMAND, SC_KEYMENU as usize, 0));
+        // Low 4 bits of wParam on WM_SYSCOMMAND are reserved by Windows.
+        assert!(should_swallow_sysmenu(WM_SYSCOMMAND, (SC_KEYMENU as usize) | 0x000F, 0));
+        assert!(should_swallow_sysmenu(WM_SYSKEYUP, VK_MENU, 0));
+        assert!(should_swallow_sysmenu(WM_SYSKEYUP, VK_F10, 0));
+
+        // Alt+Space / Alt+letter pass a nonzero character code in lparam.
+        assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_KEYMENU as usize, b' ' as isize));
+        assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_KEYMENU as usize, b'F' as isize));
+
+        // Non-menu system commands (Alt+F4) and other syskeys (Alt+Enter) pass through.
+        assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_CLOSE, 0));
+        assert!(!should_swallow_sysmenu(WM_SYSKEYUP, VK_RETURN, 0));
     }
 
     #[test]

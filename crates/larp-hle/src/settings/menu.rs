@@ -71,7 +71,9 @@ impl Swallow {
     }
 
     fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        (held & self.actions) != 0
+        // Directions also come from the analog stick. Physical D-pad buttons
+        // and arrow keys are already tracked by their own bits and key codes.
+        (held & self.actions & !DIRECTIONS) != 0
             || (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
@@ -616,12 +618,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
-            }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
-        }
+        s.menu.edit = Some(index(s.opts[o].wanted));
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -1525,6 +1522,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _held = super::super::test_globals();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();

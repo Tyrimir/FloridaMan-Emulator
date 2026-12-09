@@ -30,6 +30,19 @@ pub const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+
+/// Starts a thread; `false`, and a warning, when the system gives none (where `std::thread::spawn`
+/// panics, on the title's thread).
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+    match std::thread::Builder::new().name(name.to_owned()).spawn(f) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(thread = name, %e, "xasync: thread not started");
+            false
+        }
+    }
+}
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
@@ -182,7 +195,7 @@ impl QueueAccounting {
     }
 
     fn spawn_termination_callbacks(callbacks: Vec<TermCallback>, guard: RunningCallbackGuard) {
-        std::thread::spawn(move || {
+        spawn("xasync: terminated callback", move || {
             larp_tracy::thread_name("xasync: terminated callback");
             super::placement::title_thread();
             let _guard = guard;
@@ -289,7 +302,7 @@ impl Port {
             // The worker ends once it holds the last reference (every queue
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
-            std::thread::spawn(move || {
+            spawn("xasync: serialized port", move || {
                 larp_tracy::thread_name("xasync: serialized port");
                 super::placement::title_thread();
                 loop {
@@ -386,7 +399,8 @@ impl Pool {
         }
         state.0.push_back(task);
         if state.0.len() > state.1 {
-            std::thread::spawn(move || {
+            // (Not started: the task stays queued for a worker that is busy now.)
+            spawn("xasync: worker", move || {
                 larp_tracy::thread_name("xasync: worker");
                 super::placement::title_thread();
                 self.work()
@@ -466,7 +480,7 @@ impl Queue {
         } else {
             let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
+            let started = spawn("xasync: delay", move || {
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
                 if queue.accounting.wait_delay(deadline) {
@@ -475,6 +489,9 @@ impl Queue {
                     scheduled.run(true);
                 }
             });
+            if !started {
+                return E_OUTOFMEMORY;
+            }
         }
         S_OK
     }
@@ -673,7 +690,7 @@ pub fn XTaskQueueTerminate(
     let pending = queue.drain_pending_tasks();
     if !wait {
         if !pending.is_empty() {
-            std::thread::spawn(move || {
+            spawn("xasync: cancel pending", move || {
                 larp_tracy::thread_name("xasync: cancel pending");
                 super::placement::title_thread();
                 for task in pending {
@@ -1156,7 +1173,7 @@ pub fn pending_with(
                 };
                 let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
-                std::thread::spawn(move || {
+                let started = spawn("xasync: asynchronous work", move || {
                     larp_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
                     super::placement::title_thread();
@@ -1175,6 +1192,9 @@ pub fn pending_with(
                     // so `context` cannot alias a newer call at the same `block`.
                     complete_with_context(block as *mut AsyncBlock, context, hr, len);
                 });
+                if !started {
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {

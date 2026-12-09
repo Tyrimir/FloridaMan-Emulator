@@ -699,6 +699,43 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
+    /// Where the title keeps the frame interval it asks the device for, which
+    /// the layer makes from the block before an apply (`larp_hle::settings`
+    /// `applying`, #3556).
+    pub frame_interval: FrameInterval,
+}
+
+/// The title's frame interval in microseconds (a u32) and the frames that
+/// carry it to the device. Its settings apply makes the global from the
+/// frame-rate cap (1000000 / the cap, the cap at most 1000 and 0 read as
+/// 1000) and raises a flag; each frame's record in a ring is stamped with
+/// the global when the frame begins; and at the flag, the present side asks
+/// the device for the interval of the record of the frame in flight, once.
+/// That frame began before the apply, so a cap changed while the title runs
+/// reached the device only with the next change (#3556).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameInterval {
+    /// Offset in the image of the global.
+    pub global: usize,
+    /// Offset in the image of the ring of frame records, how many there are
+    /// (a frame's record is its id modulo this), their size, and where in a
+    /// record the stamped interval is.
+    pub ring: usize,
+    pub ring_len: usize,
+    pub record_size: usize,
+    pub interval_in_record: usize,
+    /// Offsets in the image of the ids (u64, all ones for none) of the frame
+    /// begun last and of the frame in flight to the display.
+    pub begun_id: usize,
+    pub shown_id: usize,
+    /// Offset in the image of the id (u64) the next frame begun takes. The
+    /// begin bumps it before it stamps the record and publishes the begun
+    /// id after, on its own thread, without a lock.
+    pub next_id: usize,
+    /// The frame begin (`(out, publish, r8) -> id`, all ones when it begins
+    /// none), detoured so that the frame it began is restamped with the
+    /// global as it is after it returned (`larp_hle::settings::frame_begun`).
+    pub begin: Function,
 }
 
 /// The title's own globals for the world LOD scale and the distance made of
@@ -1832,6 +1869,26 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+        // The global is made at +0x22435ce (+0x1e0fc94 at start-up) from the
+        // block's +0x660; frame begin (+0x1df4dc0) stamps it into the record
+        // (+0x1df4e4d); the present side reads the shown frame's record at
+        // +0xcd746f and the request reaches the device at +0x247abd8.
+        frame_interval: FrameInterval {
+            global: 0x98F_84AC,
+            ring: 0x75D_E4B0,
+            ring_len: 16,
+            record_size: 0x90,
+            interval_in_record: 0x18,
+            begun_id: 0x6CE_E300,
+            shown_id: 0x6CE_E308,
+            next_id: 0x75D_EDB8,
+            // push rsi, rdi, rbx; sub rsp, 20h; cmp byte [rip+57e9ff2h], 1.
+            begin: Function {
+                rva: 0x1DF_4DC0,
+                entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D, 0xF2, 0x9F, 0x7E, 0x05, 0x01],
+                rip_relative: &[9],
+            },
+        },
     }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
     // +0x5c7c855) and the metres global it is made into. The latter is

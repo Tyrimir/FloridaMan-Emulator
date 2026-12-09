@@ -143,6 +143,19 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+#[cfg(test)]
+pub(crate) fn test_mirrored_view_heap() -> Box<Heap> {
+    let mut heap = test_view_heap();
+    let size = u64::from(heap.desc.count) * u64::from(increment(VIEWS_KIND).unwrap());
+    let memory = Memory::zeroed(size, 64).expect("test guest descriptor memory");
+    heap.start = memory.address();
+    heap.memory = Some(memory);
+    let start = heap.start;
+    let at = std::ptr::from_ref(heap.as_ref()) as usize;
+    shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -330,6 +343,7 @@ impl Drop for Heap {
         if let Some(Some(host)) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
+            crate::descriptor::host::forget_gpu_range(host);
         }
     }
 }
@@ -829,6 +843,55 @@ fn ownerless_cap() -> usize {
     })
 }
 
+/// How full the views' table is, for [`fill_line`]: placed views' shapes
+/// numbered, table entries of views without a resource kept, and placed
+/// views since the last line that found the shapes full (each took
+/// [`VIEWS`]' lock to become such an entry). Written under that lock, on
+/// the paths that number a new shape or make a new entry only.
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Whether the shapes have been full, and the entries without a resource at
+/// their cap, yet: each is told once.
+static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Tells once that `FILL_TOLD[which]` has happened.
+fn tell_once(which: usize, text: impl FnOnce() -> String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
+        tracing::warn!("{}", text());
+    }
+}
+
+/// Whether a line kept to one every `every` ms is due at `now`: the first
+/// caller at or past `next` moves it on.
+fn due(next: &std::sync::atomic::AtomicU64, now: u64, every: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = next.load(Relaxed);
+    now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
+}
+
+/// The text of [`fill_line`].
+fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
+    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
+    format!(
+        "views' table: placed views' shapes {shapes} of {SHAPES} ({:.1}%); entries without a resource {ownerless} \
+         ({cap}); placed views that found the shapes full since the last line: {full}",
+        shapes as f64 * 100.0 / SHAPES as f64,
+    )
+}
+
+/// One line every five minutes (all builds) on how full the views' table
+/// is: a long session slows as the shapes of placed views fill and new
+/// placed views then become entries under [`VIEWS`]' lock.
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !due(&NEXT, crate::host::now_ms(), 300_000) {
+        return;
+    }
+    let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
+    tracing::info!("{text}");
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -839,12 +902,15 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
+        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -884,6 +950,7 @@ impl Views {
             if self.touched[i as usize] != stamp {
                 continue;
             }
+            tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
             self.ownerless_live -= 1;
             self.free_ownerless(i, generation);
         }
@@ -891,6 +958,7 @@ impl Views {
             let touched = &self.touched;
             self.ownerless.retain(|&(i, _, stamp)| touched[i as usize] == stamp);
         }
+        FILL[1].store(self.ownerless_live as u64, std::sync::atomic::Ordering::Relaxed);
         words
     }
 
@@ -1911,7 +1979,27 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, Views, normalize_placed_desc, shape_of};
+    use super::{SHAPES, View, Views, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn fill_line_is_due_once_per_interval() {
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert!(due(&next, 10, 300_000));
+        assert!(!due(&next, 10, 300_000));
+        assert!(!due(&next, 300_009, 300_000));
+        assert!(due(&next, 300_010, 300_000));
+        assert!(!due(&next, 300_011, 300_000));
+    }
+
+    #[test]
+    fn fill_text_names_counts_and_cap() {
+        let full = fill_text(SHAPES as u64, 1 << 20, 1 << 20, 42);
+        assert!(full.contains(&format!("shapes {SHAPES} of {SHAPES} (100.0%)")), "{full}");
+        assert!(full.contains("entries without a resource 1048576 (cap 1048576)"), "{full}");
+        assert!(full.ends_with("since the last line: 42"), "{full}");
+        let empty = fill_text(0, 0, 0, 0);
+        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
+    }
 
     #[test]
     fn ownerless_views_written_again_outlive_newer_ones() {
@@ -1939,7 +2027,6 @@ mod tests {
         assert_eq!(views.ownerless_live, 4);
         assert!(views.ownerless.len() <= 8);
     }
-
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

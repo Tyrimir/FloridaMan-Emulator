@@ -40,6 +40,7 @@ fn host_gpu_failed(what: &str) -> ! {
 /// another folder: `LARP_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
     larp_gpu::pipeline::use_pipeline_cache(pipelines);
+    larp_gpu::shaderprune::clear_old_translations(&dir);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 

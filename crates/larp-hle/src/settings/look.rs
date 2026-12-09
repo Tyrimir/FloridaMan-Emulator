@@ -245,7 +245,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -312,10 +312,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             for item in &list {
-                if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
-                {
-                    menu::change(s, o, None);
+                match *item {
+                    Item::Opt(o) => menu::change(s, o, None),
+                    Item::Text => menu::set_value(s, "text", None),
+                    Item::See => menu::set_see(s, menu::SEE_DEFAULT),
+                    // The preset row is an action and the panel shown is what F9 shows now, not settings.
+                    Item::Start(i) if !super::extra::fixed(i) && !matches!(super::extra::STARTS[i].key, "graphics_preset" | "panel_shown") => {
+                        super::extra::set(s, i, super::extra::default_of(&super::extra::STARTS[i]));
+                    }
+                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() => menu::set_keyboard_driving(s, false),
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -419,7 +425,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let default = super::extra::default_of(&super::extra::STARTS[i]);
+                let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -447,16 +454,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
-                None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
-                }
-            },
+            Some(&Item::Opt(o)) if act & RESET != 0 => menu::change(s, o, None),
+            Some(&Item::Opt(o)) => {
+                let count = s.opts[o].def.choices.len() + 1;
+                let now = menu::index(s.opts[o].wanted);
+                let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                menu::change(s, o, menu::pick(next));
+            }
             None => {}
         }
     } else if act & BACK != 0 {
@@ -1770,6 +1774,34 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn resetting_a_tab_resets_its_menu_rows_too() {
+        let dir = std::env::temp_dir().join(format!("larp-reset-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("options.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        menu::set_value(&mut s, "text", Some(TEXTS[1].0));
+        menu::set_see(&mut s, 60);
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(text_size(&s).0, TEXTS[0].0);
+        assert_eq!(menu::see(&s), menu::SEE_DEFAULT);
+        // A start option whose default is not its first value.
+        s.menu.look.tab = tabs(&s).iter().position(|t| t.name == "look.tab.hud").unwrap();
+        menu::set_value(&mut s, "panel_scale", Some("50"));
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(menu::value(&s, "panel_scale"), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn sample(ask_reset: bool) -> View {

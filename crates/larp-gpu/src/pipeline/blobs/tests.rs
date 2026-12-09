@@ -493,6 +493,19 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null/zero/oversize inputs return `&[]` without dereferencing `ptr`.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]
@@ -593,4 +606,32 @@ fn skip_if_all_on_disk_requires_every_variant_on_disk() {
     assert!(passed);
     assert_eq!(take_last_name().as_deref(), Some(GS_PSO));
     assert_eq!(PASSED_OVER.load(Relaxed), before);
+}
+
+/// Only folders of the same adapter and mode with another driver number go; this one, another adapter's,
+/// the PIX mode's and anything else stay.
+#[test]
+fn other_drivers_are_the_same_adapter_and_mode_only() {
+    let scratch = Scratch::new();
+    let adapter = "a1".repeat(32);
+    let ours = format!("blobs-windows-v1-{adapter}-0020000000100863-plain");
+    let names = [
+        ours.clone(),
+        format!("blobs-windows-v1-{adapter}-00200000000f23c7-plain"),
+        format!("blobs-windows-v1-{adapter}-0020000000100835-plain"),
+        format!("blobs-windows-v1-{adapter}-00200000000f23c7-pix"),
+        format!("blobs-windows-v1-{}-00200000000f23c7-plain", "b2".repeat(32)),
+        format!("blobs-windows-v1-{adapter}-old-plain"),
+        "blobs-pix".to_owned(),
+    ];
+    for name in &names {
+        fs::create_dir_all(scratch.0.join(name)).unwrap();
+    }
+    fs::write(scratch.0.join(format!("blobs-windows-v1-{adapter}-0020000000100000-plain")), b"a file").unwrap();
+    let mut found: Vec<String> = other_drivers(&scratch.0.join(&ours))
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    found.sort();
+    assert_eq!(found, [names[1].clone(), names[2].clone()]);
 }

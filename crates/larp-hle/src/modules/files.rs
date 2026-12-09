@@ -168,7 +168,10 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
 /// UTF-16 host path.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
     let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+    // `..` is resolved by `verbatim`, which stops at the drive's root; Win32 would climb above it.
+    let dot = u16::from(b'.');
+    let climbs = tail.split(|c| SEPARATORS.contains(c)).any(|part| part == [dot; 2]);
+    if is_verbatim || climbs || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return out;
@@ -932,6 +935,11 @@ mod tests {
         );
         assert_eq!(
             from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\..\..\escape"))),
+            r"\\?\C:\Games\Title\escape"
+        );
+        // A short path with `..` takes the same route, not plain concatenation Win32 would climb out of.
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16(r"\..\..\escape"))),
             r"\\?\C:\Games\Title\escape"
         );
     }

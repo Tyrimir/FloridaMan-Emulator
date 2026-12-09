@@ -510,7 +510,11 @@ fn write_zip_unique_with(
             {
                 // Another process created this candidate after next_zip_path checked it.
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // A write that failed part way (a full disk) leaves no half archive to share.
+                let _ = fs::remove_file(&dest);
+                return Err(error);
+            }
         }
     }
 }

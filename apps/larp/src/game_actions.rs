@@ -130,7 +130,7 @@ static WORLD_AT: AtomicU64 = AtomicU64::new(0);
 const WORLD_EVERY: u64 = 15;
 static CLOCK_SYNC: AtomicBool = AtomicBool::new(false);
 /// The kept toggles that are on, a bit each by their index in [`KEEPS`], and the update they were last given at.
-static KEEP: AtomicU32 = AtomicU32::new(0);
+static KEEP: AtomicU64 = AtomicU64::new(0);
 static KEEP_AT: AtomicU64 = AtomicU64::new(0);
 /// The weapon loadout last given from the menu (an index into [`LOADOUTS`]).
 static LOADOUT: AtomicUsize = AtomicUsize::new(0);
@@ -140,6 +140,47 @@ static MOVE_RATE: AtomicU32 = AtomicU32::new(0x3F93_3333);
 static TOP_SPEED: AtomicU32 = AtomicU32::new(0);
 static FILTER_STRENGTH: AtomicU32 = AtomicU32::new(0x3F80_0000);
 static FILTER: AtomicUsize = AtomicUsize::new(0);
+/// Engine power's multiplier (f32 bits; 1.0 is the vehicle's own).
+static POWER: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// What a shot does where it lands: an index into [`IMPACTS`].
+static IMPACT: AtomicUsize = AtomicUsize::new(0);
+/// The update of the last impact (one at most every [`IMPACT_GAP`] updates).
+static IMPACT_AT: AtomicU64 = AtomicU64::new(0);
+/// The camera's rotation units, learned from its aim: 0 not yet, 1 degrees, 2 radians.
+static CAM_UNITS: AtomicU32 = AtomicU32::new(0);
+/// World gravity: an index into [`GRAVITIES`].
+static GRAVITY: AtomicUsize = AtomicUsize::new(0);
+/// The title's wanted-level limit before Never wanted set it to 0.
+static MAX_WANTED: AtomicI32 = AtomicI32::new(0);
+/// Noclip: what flies (the player, or the vehicle they are in with them as its rider) and where it is kept.
+struct Fly {
+    ent: [u64; 2],
+    rider: Option<[u64; 2]>,
+    pos: [f32; 3],
+    last: [f32; 3],
+    at: std::time::Instant,
+}
+
+/// One person ESP marks: their head and feet on the screen, and how far they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mark {
+    top: [f32; 2],
+    bottom: [f32; 2],
+    metres: f32,
+}
+
+/// Where the player was before the last teleport, for Undo teleport.
+static LAST_SPOT: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+/// Noclip's flight while it is on.
+static NOCLIP: Mutex<Option<Fly>> = Mutex::new(None);
+/// What noclip let go of, kept invincible until it lands (or the update given passes).
+static LANDING: Mutex<Option<([u64; 2], Option<[u64; 2]>, u64)>> = Mutex::new(None);
+/// The people ESP marks, found every [`ESP_SCAN_EVERY`] updates.
+static NEARBY: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+/// Where ESP's marks are on the screen (0 to 1 across and down), for the overlay's thread.
+static MARKS: Mutex<Vec<Mark>> = Mutex::new(Vec::new());
+/// The speed of the vehicle the player drives, in m/s (f32 bits; NaN when on foot).
+static SPEED: AtomicU32 = AtomicU32::new(0x7FC0_0000);
 /// The position a warp holds, and for how many more frames.
 static WARP: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
 /// The deferred call copies four bytes of this; what they are does not matter.
@@ -286,6 +327,56 @@ const SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EB
 const SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME: u64 = 0xD0E2_14F5_2A3E_6759;
 /// (place (two slots), radius, what to clear): 0x0B5C0583 is the mask the scripts pass most; 0 clears nothing.
 const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
+const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F1_79E0_F2F9_2ADD;
+const SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED: u64 = 0x17EE_ABE3_B407_ECE5;
+const SET_VEHICLE_TYRES_CAN_BURST: u64 = 0xCAEF_901A_142F_5B16;
+const SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
+const GET_MAX_WANTED_LEVEL: u64 = 0x1D48_67B5_2FB3_052E;
+/// (the vehicle's reference, a multiplier): held each update.
+const SET_VEHICLE_CHEAT_POWER_INCREASE: u64 = 0xAD41_E5E7_3182_066B;
+/// (0 normal .. 3 none).
+const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
+const FORCE_LIGHTNING_FLASH: u64 = 0xAEF0_5F7F_C962_4A4D;
+/// (a place, a radius): blood and scorch marks.
+const REMOVE_DECALS_IN_RANGE: u64 = 0xFD6F_D4BF_7921_A605;
+/// (a place, a radius, two flags, where the ped's reference is written, four flags): a ped was found.
+const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+const TASK_FLEE_PED: u64 = 0x9202_8316_02BA_E8A5;
+const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B;
+const TASK_HANDS_UP: u64 = 0x8658_06EF_0D15_4CE6;
+const TASK_COWER: u64 = 0x716F_71EA_C14E_0161;
+const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
+const SET_PED_KEEP_TASK: u64 = 0xF043_FD10_68E2_C789;
+const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
+/// (where the ped's reference is: the native clears it).
+const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
+const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
+const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
+const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+/// (the rotation order, 2): pitch, roll, yaw.
+const GET_GAMEPLAY_CAM_ROT: u64 = 0xA7D6_A859_FDAD_2D4A;
+/// (from, to, what it hits, an entity it passes through, options): a probe's handle.
+const START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE: u64 = 0x5CE1_AA79_C886_F927;
+/// (the handle; where it writes hit, end, normal and the entity hit; a flag): 2 when done.
+const GET_SHAPE_TEST_RESULT: u64 = 0xAEF7_04E2_1217_5383;
+/// (a place, a type, a size, audible, invisible, camera shake).
+const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+/// (a place, how many flames, a flag, a size, a flag).
+const START_SCRIPT_FIRE: u64 = 0xFBAF_C777_947C_9E81;
+/// (an entity, collision, physics, a flag).
+const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
+/// (an entity, a heading in radians).
+const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
+/// (an entity, 0 to 255, a flag).
+const SET_ENTITY_ALPHA: u64 = 0xE261_8458_F208_96D4;
+const RESET_ENTITY_ALPHA: u64 = 0xB886_2654_8BB4_610B;
+const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
+const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
+/// (a place, where x and y are written, 0 to 1 across and down): the place is on the screen.
+const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
+/// (an entity): metres a second.
+const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
 const CLEAR_AREA_MASK: u64 = 0x0B5C_0583;
 const STOP_FIRE_IN_RANGE: u64 = 0x42BD_E8F7_24C7_0DB8;
 const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
@@ -335,7 +426,7 @@ const LOADOUTS: [u32; 28] = [
 const FISTS_OR_KNIFE: u32 = 0x9D55_58E1;
 
 /// Menu toggles kept up on the title's thread while on (a bit each in [`KEEP`]), with the natives each needs.
-const KEEPS: [(&str, &[u64]); 29] = [
+const KEEPS: [(&str, &[u64]); 35] = [
     ("player.stamina", &[RESTORE_PED_STAMINA, GET_PED_MAX_STAMINA]),
     ("player.focus", &[CHARGE_SPECIAL_ABILITY]),
     ("player.invisible", &[SET_ENTITY_VISIBLE]),
@@ -372,19 +463,63 @@ const KEEPS: [(&str, &[u64]); 29] = [
     ("world.flee", &[SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME]),
     ("misc.no_shake", &[STOP_GAMEPLAY_CAM_SHAKING]),
     ("misc.filter_keep", &[SET_TRANSITION_TIMECYCLE_MODIFIER, SET_TIMECYCLE_MODIFIER_STRENGTH]),
+    ("vehicle.power", &[GET_VEHICLE_PED_IS_USING, SET_VEHICLE_CHEAT_POWER_INCREASE]),
+    (
+        "weapons.impact",
+        &[
+            IS_PED_SHOOTING,
+            GET_GAMEPLAY_CAM_COORD,
+            GET_GAMEPLAY_CAM_ROT,
+            GET_ENTITY_COORDS,
+            START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+            GET_SHAPE_TEST_RESULT,
+        ],
+    ),
+    (
+        "player.noclip",
+        &[
+            GET_VEHICLE_PED_IS_USING,
+            GET_ENTITY_COORDS,
+            SET_ENTITY_COORDS,
+            GET_GAMEPLAY_CAM_ROT,
+            FREEZE_ENTITY_POSITION,
+            SET_ENTITY_COLLISION,
+            SET_ENTITY_HEADING,
+        ],
+    ),
+    (
+        "visuals.esp",
+        &[GET_CLOSEST_PED, GET_ENTITY_COORDS, GET_SCREEN_COORD_FROM_WORLD_COORD, DOES_ENTITY_EXIST, IS_ENTITY_DEAD],
+    ),
+    ("visuals.speedometer", &[GET_VEHICLE_PED_IS_USING, GET_ENTITY_SPEED]),
+    ("visuals.crosshair", &[]),
 ];
+/// Kept toggles not saved in `trainer.ini`: set by a value of their own (a number or a choice, which is not saved),
+/// or not to be on at once at a start (noclip).
+const UNSAVED: [&str; 3] = ["vehicle.power", "weapons.impact", "player.noclip"];
 /// The kept toggles whose natives hold for one frame only: given every update.
-const EVERY_FRAME: [&str; 5] = ["player.fast_run", "world.no_traffic", "world.no_peds", "world.flee", "misc.no_shake"];
+const EVERY_FRAME: [&str; 10] = [
+    "player.fast_run",
+    "world.no_traffic",
+    "world.no_peds",
+    "world.flee",
+    "misc.no_shake",
+    "vehicle.power",
+    "weapons.impact",
+    "player.noclip",
+    "visuals.esp",
+    "visuals.speedometer",
+];
 
 /// The bits of [`EVERY_FRAME`] in [`KEEP`].
-fn frame_mask() -> u32 {
-    static MASK: OnceLock<u32> = OnceLock::new();
+fn frame_mask() -> u64 {
+    static MASK: OnceLock<u64> = OnceLock::new();
     *MASK.get_or_init(|| EVERY_FRAME.iter().filter_map(|id| keep_index(id)).fold(0, |m, i| m | 1 << i))
 }
 /// How many updates apart the other kept toggles are given to the title again.
 const KEEP_EVERY: u64 = 30;
 /// One-shot menu actions done through natives, with the natives each needs.
-const ACTS: [(&str, &[u64]); 29] = [
+const ACTS: [(&str, &[u64]); 41] = [
     ("vehicle.repair", &[GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED]),
     ("vehicle.clean", &[GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL]),
     ("vehicle.flip", &[GET_VEHICLE_PED_IS_USING, SET_VEHICLE_ON_GROUND_PROPERLY]),
@@ -414,9 +549,39 @@ const ACTS: [(&str, &[u64]); 29] = [
     ("misc.filter_strength", &[SET_TIMECYCLE_MODIFIER_STRENGTH]),
     ("teleport.waypoint", &[IS_WAYPOINT_ACTIVE, GET_WAYPOINT_COORDS, GET_ENTITY_COORDS, SET_ENTITY_COORDS]),
     ("teleport.clear_waypoint", &[SET_WAYPOINT_OFF]),
+    ("teleport.undo", &[GET_ENTITY_COORDS, SET_ENTITY_COORDS]),
+    ("world.gravity", &[SET_GRAVITY_LEVEL]),
+    ("world.lightning", &[FORCE_LIGHTNING_FLASH]),
+    ("world.clean", &[GET_ENTITY_COORDS, REMOVE_DECALS_IN_RANGE]),
+    ("npc.flee", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, TASK_FLEE_PED]),
+    ("npc.attack", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, TASK_COMBAT_PED]),
+    ("npc.hands_up", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, TASK_HANDS_UP]),
+    ("npc.cower", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, TASK_COWER]),
+    ("npc.freeze", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, FREEZE_ENTITY_POSITION]),
+    ("npc.unfreeze", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, FREEZE_ENTITY_POSITION]),
+    ("npc.kill", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, SET_ENTITY_HEALTH]),
+    ("npc.delete", &[GET_ENTITY_COORDS, GET_CLOSEST_PED, SET_ENTITY_AS_MISSION_ENTITY, DELETE_PED]),
 ];
 /// How far around the player Clear area and Put out fires reach, in metres.
 const AREA_RADIUS: f32 = 50.0;
+/// How far the Nearby person page looks for someone, in metres.
+const NEAR_RADIUS: f32 = 30.0;
+/// The fewest updates between two impacts of the impact rounds (an automatic weapon shoots every update).
+const IMPACT_GAP: u64 = 6;
+/// An explosion or fire no nearer the player than this, in metres.
+const IMPACT_CLEAR: f32 = 4.0;
+/// Noclip's speed, in metres a second (Shift: four times).
+const NOCLIP_SPEED: f32 = 10.0;
+/// How far ESP looks, in metres, and how many it marks at most.
+const ESP_RANGE: f32 = 120.0;
+const ESP_MAX: usize = 32;
+/// How many updates apart ESP looks for people again (it moves its marks every other update).
+const ESP_SCAN_EVERY: u64 = 15;
+
+/// The menu's impact rounds: what a shot does where it lands (the first, Off, nothing).
+pub const IMPACTS: [&str; 5] = ["Off", "Explosive", "Fire", "Teleport", "One-hit kill"];
+/// The menu's world gravity levels, SET_GRAVITY_LEVEL's 0 to 3.
+pub const GRAVITIES: [&str; 4] = ["Normal", "Low", "Very low", "None"];
 
 /// A place as a native takes it: four packed floats (the fourth 0) in two slots.
 fn vec_slots(v: [f32; 3]) -> [u64; 2] {
@@ -427,6 +592,142 @@ fn vec_slots(v: [f32; 3]) -> [u64; 2] {
 fn slots_vec(out: [u64; 4]) -> [f32; 3] {
     [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits)
 }
+
+/// Two slots a native writes through a pointer (an entity's reference, a place), aligned as the title's vectors.
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct Slots2([u64; 2]);
+
+impl Slots2 {
+    /// The address a native is given to write through.
+    fn address(&mut self) -> u64 {
+        self as *mut Slots2 as u64
+    }
+}
+
+/// Remembers where the player was before a teleport, for Undo teleport.
+fn remember_spot(here: [f32; 3]) {
+    *LAST_SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(here);
+}
+
+/// The direction a camera rotation (pitch, roll, yaw; in degrees or radians) looks along.
+fn aim_direction(rot: [f32; 3], degrees: bool) -> [f32; 3] {
+    let k = if degrees { std::f32::consts::PI / 180.0 } else { 1.0 };
+    let (pitch, yaw) = (rot[0] * k, rot[2] * k);
+    [-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()]
+}
+
+/// Noclip's keys: forward, right and up (each -1, 0 or 1) and fast (1 or 0), with the title's window in front and
+/// Alt up (Alt with W, S, A, D moves the menu).
+fn noclip_keys() -> [f32; 4] {
+    use larp_menu::poll::{down, focused};
+    const VK_SHIFT: u8 = 0x10;
+    const VK_CONTROL: u8 = 0x11;
+    const VK_MENU: u8 = 0x12;
+    const VK_SPACE: u8 = 0x20;
+    if !focused() || down(VK_MENU) {
+        return [0.0; 4];
+    }
+    let key = |vk: u8| if down(vk) { 1.0 } else { 0.0 };
+    let either = |a: u8, b: u8| if down(a) || down(b) { 1.0 } else { 0.0 };
+    [
+        key(b'W') - key(b'S'),
+        key(b'D') - key(b'A'),
+        either(VK_SPACE, b'E') - either(VK_CONTROL, b'Q'),
+        key(VK_SHIFT),
+    ]
+}
+
+/// Where noclip goes next: along the camera's aim forward, along its right sideways (level), straight up and down.
+fn noclip_step(pos: [f32; 3], aim: [f32; 3], yaw: f32, [fwd, side, up]: [f32; 3], step: f32) -> [f32; 3] {
+    let right = [yaw.cos(), yaw.sin(), 0.0];
+    [
+        pos[0] + (aim[0] * fwd + right[0] * side) * step,
+        pos[1] + (aim[1] * fwd + right[1] * side) * step,
+        pos[2] + (aim[2] * fwd + up) * step,
+    ]
+}
+
+/// Where ESP asks for the nearest person, and how far around each: the player's place, eight places 25 m out and
+/// twelve 70 m out (each closest-ped call finds one).
+fn esp_samples(here: [f32; 3]) -> Vec<([f32; 3], f32)> {
+    let ring = |n: usize, out: f32, radius: f32| {
+        (0..n).map(move |i| {
+            let a = i as f32 * std::f32::consts::TAU / n as f32;
+            ([here[0] + a.cos() * out, here[1] + a.sin() * out, here[2]], radius)
+        })
+    };
+    std::iter::once((here, 15.0)).chain(ring(8, 25.0, 15.0)).chain(ring(12, 70.0, 25.0)).collect()
+}
+
+/// Starts (once) the thread that draws ESP, the crosshair and the speedometer onto the overlay, twenty times a
+/// second while any is on: the painting is that thread's, never the title's.
+fn overlay_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("larp-trainer-overlay".into()).spawn(|| {
+            let mut shown = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let kept = KEEP.load(Ordering::Relaxed);
+                let on = |id: &str| keep_index(id).is_some_and(|i| kept & 1 << i != 0);
+                let (esp, crosshair, speed) = (on("visuals.esp"), on("visuals.crosshair"), on("visuals.speedometer"));
+                if !(esp || crosshair || speed) {
+                    if std::mem::take(&mut shown) {
+                        larp_menu::overlay::publish_from(larp_menu::overlay::Source::Trainer, &[]);
+                    }
+                    continue;
+                }
+                let width = 1080.0 * larp_menu::poll::window_aspect().unwrap_or(16.0 / 9.0);
+                let marks = if esp { MARKS.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { Vec::new() };
+                let speed = if speed { f32::from_bits(SPEED.load(Ordering::Relaxed)) } else { f32::NAN };
+                larp_menu::overlay::publish_from(
+                    larp_menu::overlay::Source::Trainer,
+                    &overlay_cmds(width, &marks, crosshair, speed),
+                );
+                shown = true;
+            }
+        });
+        if let Err(why) = spawned {
+            log(&format!("the trainer's overlay thread did not start: {why}"));
+        }
+    });
+}
+
+/// What the trainer draws, in pixels of a 1080-line picture `width` wide: a box and the distance for each ESP mark,
+/// a crosshair at the middle, the speed (m/s; NaN for none) at the bottom right.
+fn overlay_cmds(width: f32, marks: &[Mark], crosshair: bool, speed: f32) -> Vec<larp_menu::overlay::Cmd> {
+    use larp_menu::overlay::Cmd;
+    const LINE: [u8; 4] = [255, 214, 64, 230];
+    const WHITE: [u8; 4] = [255, 255, 255, 230];
+    let mut cmds = Vec::new();
+    for m in marks {
+        let (top, bottom) = (m.top[1] * 1080.0, m.bottom[1] * 1080.0);
+        let h = (bottom - top).abs().max(6.0);
+        let w = h * 0.45;
+        let (x, y) = ((m.top[0] + m.bottom[0]) * 0.5 * width - w * 0.5, top.min(bottom));
+        for (rx, ry, rw, rh) in [(x, y, w, 2.0), (x, y + h - 2.0, w, 2.0), (x, y, 2.0, h), (x + w - 2.0, y, 2.0, h)] {
+            cmds.push(Cmd::Rect { x: rx, y: ry, w: rw, h: rh, colour: LINE });
+        }
+        cmds.push(Cmd::Text { x, y: y + h + 2.0, text: format!("{:.0} m", m.metres), size: 16.0, colour: LINE });
+    }
+    if crosshair {
+        let c = width * 0.5;
+        cmds.push(Cmd::Rect { x: c - 9.0, y: 539.0, w: 18.0, h: 2.0, colour: WHITE });
+        cmds.push(Cmd::Rect { x: c - 1.0, y: 531.0, w: 2.0, h: 18.0, colour: WHITE });
+    }
+    if speed.is_finite() {
+        cmds.push(Cmd::Text {
+            x: width - 300.0,
+            y: 960.0,
+            text: format!("{:.0} km/h  {:.0} mph", speed * 3.6, speed * 2.237),
+            size: 34.0,
+            colour: WHITE,
+        });
+    }
+    cmds
+}
+
 
 /// A float a native gave back in its first slot.
 fn slot_float(out: [u64; 4]) -> f32 {
@@ -908,6 +1209,9 @@ impl Game {
                 }
                 // SAFETY: as above; SET_ENTITY_INVINCIBLE with the reference's two slots and on or off.
                 unsafe { self.native(SET_ENTITY_INVINCIBLE, &[me[0], me[1], u64::from(on)]) }?;
+                // Optional: an executable without it keeps the invincibility alone.
+                // SAFETY: as above; the reference and whether it can be damaged.
+                let _ = unsafe { self.native(SET_ENTITY_CAN_BE_DAMAGED, &[me[0], me[1], u64::from(!on)]) };
                 Ok(format!("god mode {} (the player's reference {:#x} {:#x})", if on { "on" } else { "off" }, me[0], me[1]))
             }
             Request::Teleport { to } => {
@@ -920,6 +1224,10 @@ impl Game {
                 let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
                 // (true, false, false, false, -1.0) as the reference trainer passes them: with the first flag false
                 // the native ends the ped's tasks, and repeated quickly that faulted in the title's task teardown.
+                // SAFETY: forwarded from this function's contract.
+                if let Some(here) = unsafe { self.world_position() } {
+                    remember_spot(here);
+                }
                 // SAFETY: as above; SET_ENTITY_COORDS with its nine slots.
                 unsafe { self.native(SET_ENTITY_COORDS, &[me[0], me[1], place[0], place[1], 1, 0, 0, 0, float_slot(-1.0)]) }?;
                 // SAFETY: forwarded from this function's contract.
@@ -1057,12 +1365,81 @@ impl Game {
                         if to[2] == 0.0 {
                             to[2] = unsafe { self.world_position() }.map_or(0.0, |p| p[2]);
                         }
+                        if let Some(here) = unsafe { self.world_position() } {
+                            remember_spot(here);
+                        }
                         // The vehicle the player is in goes with them.
                         let target = unsafe { self.vehicle(me) }.unwrap_or(me);
                         let place = vec_slots(to);
                         unsafe { self.native(SET_ENTITY_COORDS, &[target[0], target[1], place[0], place[1], 1, 0, 0, 0, float_slot(-1.0)]) }?
                     }
                     "teleport.clear_waypoint" => unsafe { self.native(SET_WAYPOINT_OFF, &[]) }?,
+                    "teleport.undo" => {
+                        let back = LAST_SPOT.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("no teleport to undo")?;
+                        if let Some(here) = unsafe { self.world_position() } {
+                            remember_spot(here);
+                        }
+                        let target = unsafe { self.vehicle(me) }.unwrap_or(me);
+                        let place = vec_slots(back);
+                        unsafe { self.native(SET_ENTITY_COORDS, &[target[0], target[1], place[0], place[1], 1, 0, 0, 0, float_slot(-1.0)]) }?
+                    }
+                    "world.gravity" => unsafe { self.native(SET_GRAVITY_LEVEL, &[arg.min(3)]) }?,
+                    "world.lightning" => unsafe { self.native(FORCE_LIGHTNING_FLASH, &[]) }?,
+                    "world.clean" => {
+                        let here = vec_slots(unsafe { self.world_position() }.ok_or("the player's place does not read")?);
+                        unsafe { self.native(REMOVE_DECALS_IN_RANGE, &[here[0], here[1], float_slot(AREA_RADIUS)]) }?
+                    }
+                    "player.max_wanted" => {
+                        if arg != 0 {
+                            // The title's own limit, read before the first 0 (a limit already 0 was ours).
+                            let limit = unsafe { self.native(GET_MAX_WANTED_LEVEL, &[]) }.map_or(0, |out| out[0] as i32);
+                            if limit > 0 {
+                                MAX_WANTED.store(limit, Ordering::Relaxed);
+                            }
+                            unsafe { self.native(SET_MAX_WANTED_LEVEL, &[0]) }?
+                        } else {
+                            let limit = MAX_WANTED.load(Ordering::Relaxed);
+                            unsafe { self.native(SET_MAX_WANTED_LEVEL, &[if limit > 0 { limit as u64 } else { 5 }]) }?
+                        }
+                    }
+                    id if id.starts_with("npc.") => {
+                        let who = unsafe { self.nearest_person(me) }?;
+                        let [p, q] = who;
+                        // The task kept: the person does not drop it for what goes on around them.
+                        let hold = || -> Result<(), String> {
+                            unsafe { self.native(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[p, q, 1]) }?;
+                            unsafe { self.native(SET_PED_KEEP_TASK, &[p, q, 1]) }?;
+                            Ok(())
+                        };
+                        match id {
+                            "npc.flee" => {
+                                let _ = hold();
+                                unsafe { self.native(TASK_FLEE_PED, &[p, q, me[0], me[1], 0, 0]) }?
+                            }
+                            "npc.attack" => {
+                                let _ = hold();
+                                unsafe { self.native(TASK_COMBAT_PED, &[p, q, me[0], me[1], 0, 0, 0, 0]) }?
+                            }
+                            "npc.hands_up" => {
+                                let _ = hold();
+                                unsafe { self.native(TASK_HANDS_UP, &[p, q, 10_000, me[0], me[1], u64::MAX, 0]) }?
+                            }
+                            "npc.cower" => {
+                                let _ = hold();
+                                unsafe { self.native(TASK_COWER, &[p, q, 10_000, me[0], me[1], 0]) }?
+                            }
+                            "npc.freeze" | "npc.unfreeze" => {
+                                unsafe { self.native(FREEZE_ENTITY_POSITION, &[p, q, u64::from(id == "npc.freeze")]) }?
+                            }
+                            "npc.kill" => unsafe { self.native(SET_ENTITY_HEALTH, &[p, q, 0, me[0], me[1], 0, 0]) }?,
+                            "npc.delete" => {
+                                unsafe { self.native(SET_ENTITY_AS_MISSION_ENTITY, &[p, q, 1, 1]) }?;
+                                let mut gone = Slots2([p, q]);
+                                unsafe { self.native(DELETE_PED, &[gone.address()]) }?
+                            }
+                            _ => return Err(format!("{id}: not an action")),
+                        }
+                    }
                     _ => return Err(format!("{id}: not an action")),
                 };
                 Ok(format!("{id} done ({arg:#x})"))
@@ -1139,6 +1516,11 @@ impl Game {
                 if let Some([va, vb]) = unsafe { self.vehicle([a, b]) } {
                     if KEEPS[index].0 == "vehicle.god" {
                         unsafe { self.native(SET_ENTITY_INVINCIBLE, &[va, vb, flag]) }?;
+                        // Optional (an executable without them keeps the invincibility alone): no dents, no
+                        // burst tyres, no damage at all.
+                        let _ = unsafe { self.native(SET_ENTITY_CAN_BE_DAMAGED, &[va, vb, u64::from(!on)]) };
+                        let _ = unsafe { self.native(SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED, &[va, vb, u64::from(!on)]) };
+                        let _ = unsafe { self.native(SET_VEHICLE_TYRES_CAN_BURST, &[va, vb, u64::from(!on)]) };
                     } else {
                         let percent = float_slot(if on { 100.0 } else { 0.0 });
                         unsafe { self.native(MODIFY_VEHICLE_TOP_SPEED, &[va, vb, percent]) }?;
@@ -1198,9 +1580,289 @@ impl Game {
             "misc.no_shake" if on => _ = unsafe { self.native(STOP_GAMEPLAY_CAM_SHAKING, &[1]) }?,
             // The title's own effects replace the modifier: given again while kept.
             "misc.filter_keep" if on => unsafe { self.filter() }?,
+            "vehicle.power" => {
+                if let Some([va, vb]) = unsafe { self.vehicle([a, b]) } {
+                    let power = if on { u64::from(POWER.load(Ordering::Relaxed)) } else { float_slot(1.0) };
+                    unsafe { self.native(SET_VEHICLE_CHEAT_POWER_INCREASE, &[va, vb, power]) }?;
+                }
+            }
+            "weapons.impact" if on => unsafe { self.impact([a, b]) }?,
+            "player.noclip" => unsafe { self.noclip([a, b], on) }?,
+            "visuals.esp" if on => unsafe { self.esp([a, b]) }?,
+            "visuals.esp" => {
+                NEARBY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                MARKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            "visuals.speedometer" => {
+                let speed = match unsafe { self.vehicle([a, b]) } {
+                    Some(v) if on && FRAMES.load(Ordering::Relaxed).is_multiple_of(6) => {
+                        f32::from_bits(unsafe { self.native(GET_ENTITY_SPEED, &v) }?[0] as u32)
+                    }
+                    Some(_) if on => return Ok(()),
+                    _ => f32::NAN,
+                };
+                SPEED.store(speed.to_bits(), Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        if KEEPS[index].0.starts_with("visuals.") {
+            overlay_thread();
+        }
+        Ok(())
+    }
+
+    /// Whether the camera's rotations are in degrees (learned by [`Self::aim_hit`]; degrees until then).
+    fn cam_degrees() -> bool {
+        CAM_UNITS.load(Ordering::Relaxed) != 2
+    }
+
+    /// Noclip: each update what flies is frozen, without collision, faces the camera and is set where it is kept,
+    /// moved by W, S, A, D (where the camera looks), Space or E up, Ctrl or Q down, Shift four times as fast. Off:
+    /// let go where it is, invincible until it lands.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn noclip(&self, me: [u64; 2], on: bool) -> Result<(), String> {
+        let mut fly = NOCLIP.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY (each call): forwarded from this function's contract, with the native's arguments in its form.
+        let coords = |e: [u64; 2]| unsafe { self.native(GET_ENTITY_COORDS, &[e[0], e[1], 1]) }.map(slots_vec);
+        let alpha = |e: [u64; 2]| {
+            let _ = unsafe { self.native(SET_ENTITY_ALPHA, &[e[0], e[1], 110, 0]) };
+            let _ = unsafe { self.native(SET_ENTITY_INVINCIBLE, &[e[0], e[1], 1]) };
+        };
+        if !on {
+            if let Some(f) = fly.take() {
+                for e in std::iter::once(f.ent).chain(f.rider) {
+                    let _ = unsafe { self.native(RESET_ENTITY_ALPHA, &e) };
+                }
+                let e = f.ent;
+                let _ = unsafe { self.native(SET_ENTITY_COLLISION, &[e[0], e[1], 1, 1, 0]) };
+                unsafe { self.native(FREEZE_ENTITY_POSITION, &[e[0], e[1], 0]) }?;
+                let still = vec_slots([0.0; 3]);
+                let _ = unsafe { self.native(SET_ENTITY_VELOCITY, &[e[0], e[1], still[0], still[1]]) };
+                *LANDING.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((f.ent, f.rider, FRAMES.load(Ordering::Relaxed) + 8 * 60));
+            }
+            return Ok(());
+        }
+        if fly.is_none() {
+            let (ent, rider) = match unsafe { self.vehicle(me) } {
+                Some(v) => (v, Some(me)),
+                None => (me, None),
+            };
+            let here = coords(ent)?;
+            for e in std::iter::once(ent).chain(rider) {
+                alpha(e);
+            }
+            *fly = Some(Fly { ent, rider, pos: here, last: here, at: std::time::Instant::now() });
+        }
+        let f = fly.as_mut().ok_or("no flight")?;
+        let dt = f.at.elapsed().as_secs_f32().min(0.1);
+        f.at = std::time::Instant::now();
+        let at = coords(f.ent)?;
+        // Moved by something else (a teleport): carry on from there.
+        if (0..3).map(|i| (at[i] - f.last[i]).powi(2)).sum::<f32>() > 9.0 {
+            f.pos = at;
+        }
+        let rot = slots_vec(unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }?);
+        let degrees = Self::cam_degrees();
+        let yaw = if degrees { rot[2].to_radians() } else { rot[2] };
+        let [fwd, side, up, fast] = noclip_keys();
+        let step = NOCLIP_SPEED * (1.0 + 3.0 * fast) * dt;
+        f.pos = noclip_step(f.pos, aim_direction(rot, degrees), yaw, [fwd, side, up], step);
+        let [a, b] = f.ent;
+        let place = vec_slots(f.pos);
+        unsafe { self.native(FREEZE_ENTITY_POSITION, &[a, b, 1]) }?;
+        unsafe { self.native(SET_ENTITY_COLLISION, &[a, b, 0, 0, 0]) }?;
+        unsafe { self.native(SET_ENTITY_COORDS, &[a, b, place[0], place[1], 1, 0, 0, 0, float_slot(-1.0)]) }?;
+        unsafe { self.native(SET_ENTITY_HEADING, &[a, b, float_slot(yaw)]) }?;
+        f.last = coords(f.ent)?;
+        // The title's own scripts can undo these: given again twice a second.
+        if FRAMES.load(Ordering::Relaxed).is_multiple_of(30) {
+            for e in std::iter::once(f.ent).chain(f.rider) {
+                alpha(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// ESP: the people about the player (the nearest to 21 places on two rings around them, every [`ESP_SCAN_EVERY`]
+    /// updates), and every other update where their heads and feet are on the screen, into [`MARKS`] for the
+    /// overlay's thread. Not GET_PED_NEARBY_PEDS: its list is made on the script heap, and this call has no script
+    /// context (it faulted in the title on 2026-12-08, reading through a null pointer in that native).
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn esp(&self, me: [u64; 2]) -> Result<(), String> {
+        let frame = FRAMES.load(Ordering::Relaxed);
+        if !frame.is_multiple_of(2) {
+            return Ok(());
+        }
+        // SAFETY (each call): forwarded from this function's contract, with the native's arguments in its form; the
+        // buffers outlive the calls that write them.
+        let here = slots_vec(unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }?);
+        if frame.is_multiple_of(ESP_SCAN_EVERY) {
+            let mut people: Vec<[u64; 2]> = Vec::new();
+            for (at, radius) in esp_samples(here) {
+                let mut found = Slots2::default();
+                let place = vec_slots(at);
+                let ok = unsafe {
+                    self.native(GET_CLOSEST_PED, &[place[0], place[1], float_slot(radius), 1, 1, found.address(), 0, 0, 0, 0])
+                }?[0]
+                    & 0xFF;
+                if ok != 0 && found.0[0] != 0 && found.0 != me && !people.contains(&found.0) {
+                    people.push(found.0);
+                }
+            }
+            *NEARBY.lock().unwrap_or_else(|e| e.into_inner()) = people;
+        }
+        let people = NEARBY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let screen = |at: [f32; 3]| -> Option<[f32; 2]> {
+            let (mut x, mut y) = (Slots2::default(), Slots2::default());
+            let place = vec_slots(at);
+            let on = unsafe {
+                self.native(GET_SCREEN_COORD_FROM_WORLD_COORD, &[place[0], place[1], x.address(), y.address()])
+            }
+            .ok()?[0]
+                & 0xFF;
+            let p = [f32::from_bits(x.0[0] as u32), f32::from_bits(y.0[0] as u32)];
+            (on != 0 && p.iter().all(|v| (0.0..=1.0).contains(v))).then_some(p)
+        };
+        let mut marks = Vec::new();
+        for p in people {
+            if marks.len() >= ESP_MAX {
+                break;
+            }
+            let alive = unsafe { self.native(DOES_ENTITY_EXIST, &p) }.is_ok_and(|o| o[0] & 0xFF != 0)
+                && unsafe { self.native(IS_ENTITY_DEAD, &p) }.is_ok_and(|o| o[0] & 0xFF == 0);
+            if !alive {
+                continue;
+            }
+            let Ok(out) = (unsafe { self.native(GET_ENTITY_COORDS, &[p[0], p[1], 1]) }) else { continue };
+            let at = slots_vec(out);
+            let metres = (0..3).map(|i| (at[i] - here[i]).powi(2)).sum::<f32>().sqrt();
+            if metres > ESP_RANGE {
+                continue;
+            }
+            if let (Some(top), Some(bottom)) = (screen([at[0], at[1], at[2] + 0.9]), screen([at[0], at[1], at[2] - 1.0])) {
+                marks.push(Mark { top, bottom, metres });
+            }
+        }
+        *MARKS.lock().unwrap_or_else(|e| e.into_inner()) = marks;
+        Ok(())
+    }
+
+    /// The impact rounds ([`IMPACTS`]): while the player shoots, what the shot does where the camera's aim lands.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn impact(&self, me: [u64; 2]) -> Result<(), String> {
+        let kind = IMPACT.load(Ordering::Relaxed);
+        let frame = FRAMES.load(Ordering::Relaxed);
+        if kind == 0 || frame < IMPACT_AT.load(Ordering::Relaxed) + IMPACT_GAP {
+            return Ok(());
+        }
+        // SAFETY (each call): forwarded from this function's contract, with the native's arguments in its form.
+        if unsafe { self.native(IS_PED_SHOOTING, &me) }?[0] & 0xFF == 0 {
+            return Ok(());
+        }
+        IMPACT_AT.store(frame, Ordering::Relaxed);
+        let Some((at, hit)) = unsafe { self.aim_hit(me) }? else { return Ok(()) };
+        let here = unsafe { self.world_position() }.ok_or("the player's place does not read")?;
+        let near = (0..3).map(|i| (at[i] - here[i]).powi(2)).sum::<f32>() < IMPACT_CLEAR * IMPACT_CLEAR;
+        let place = vec_slots(at);
+        match IMPACTS[kind.min(IMPACTS.len() - 1)] {
+            "Explosive" if !near => {
+                _ = unsafe { self.native(ADD_EXPLOSION, &[place[0], place[1], 0, float_slot(1.0), 1, 0, float_slot(1.0)]) }?
+            }
+            "Fire" if !near => {
+                _ = unsafe { self.native(START_SCRIPT_FIRE, &[place[0], place[1], float_slot(25.0), 0, float_slot(1.0), 0]) }?
+            }
+            "Teleport" => {
+                remember_spot(here);
+                let target = unsafe { self.vehicle(me) }.unwrap_or(me);
+                let up = vec_slots([at[0], at[1], at[2] + 1.0]);
+                _ = unsafe { self.native(SET_ENTITY_COORDS, &[target[0], target[1], up[0], up[1], 1, 0, 0, 0, float_slot(-1.0)]) }?
+            }
+            "One-hit kill" => {
+                if hit[0] != 0
+                    && hit != me
+                    && self.natives.find(IS_ENTITY_A_PED).is_some()
+                    && unsafe { self.native(IS_ENTITY_A_PED, &hit) }?[0] & 0xFF != 0
+                {
+                    unsafe { self.native(SET_ENTITY_HEALTH, &[hit[0], hit[1], 0, me[0], me[1], 0, 0]) }?;
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Where the camera's aim (the crosshair's line) meets something within 1 km, and the entity it hit (zeros
+    /// for none): a synchronous line probe from the gameplay camera.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn aim_hit(&self, me: [u64; 2]) -> Result<Option<([f32; 3], [u64; 2])>, String> {
+        // SAFETY (each call): forwarded from this function's contract, with the native's arguments in its form;
+        // the buffers outlive the call that writes them.
+        let from = slots_vec(unsafe { self.native(GET_GAMEPLAY_CAM_COORD, &[]) }?);
+        let rot = slots_vec(unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }?);
+        let mut units = CAM_UNITS.load(Ordering::Relaxed);
+        if units == 0 {
+            // Learned once: whichever reading of the rotation points nearer the player from the camera.
+            let Some(p) = (unsafe { self.world_position() }) else { return Ok(None) };
+            let to_me = [p[0] - from[0], p[1] - from[1], p[2] + 0.4 - from[2]];
+            let length = to_me.iter().map(|c| c * c).sum::<f32>().sqrt();
+            if length < 0.5 {
+                return Ok(None);
+            }
+            let dot = |d: [f32; 3]| (0..3).map(|i| d[i] * to_me[i]).sum::<f32>();
+            units = if dot(aim_direction(rot, true)) >= dot(aim_direction(rot, false)) { 1 } else { 2 };
+            CAM_UNITS.store(units, Ordering::Relaxed);
+        }
+        let d = aim_direction(rot, units == 1);
+        let end = vec_slots([from[0] + d[0] * 1000.0, from[1] + d[1] * 1000.0, from[2] + d[2] * 1000.0]);
+        let start = vec_slots(from);
+        let probe = unsafe {
+            self.native(START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, &[start[0], start[1], end[0], end[1], u64::MAX, me[0], me[1], 7])
+        }?[0] as u32;
+        let (mut hit, mut at, mut normal, mut entity) = (Slots2::default(), Slots2::default(), Slots2::default(), Slots2::default());
+        let done = unsafe {
+            self.native(
+                GET_SHAPE_TEST_RESULT,
+                &[u64::from(probe), hit.address(), at.address(), normal.address(), entity.address(), 0],
+            )
+        }?[0] as u32;
+        if done != 2 || hit.0[0] & 0xFF == 0 {
+            return Ok(None);
+        }
+        Ok(Some((slots_vec([at.0[0], at.0[1], 0, 0]), entity.0)))
+    }
+
+    /// The person nearest the player within [`NEAR_RADIUS`] (not the player): GET_CLOSEST_PED at the player's
+    /// place, then about it.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn nearest_person(&self, me: [u64; 2]) -> Result<[u64; 2], String> {
+        let here = unsafe { self.world_position() }.ok_or("the player's place does not read")?;
+        let around = (0..8).map(|i| {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            ([here[0] + a.cos() * 8.0, here[1] + a.sin() * 8.0, here[2]], NEAR_RADIUS / 2.0)
+        });
+        for (at, radius) in std::iter::once((here, NEAR_RADIUS)).chain(around) {
+            let mut found = Slots2::default();
+            let place = vec_slots(at);
+            // SAFETY: forwarded from this function's contract; the buffer outlives the call that writes it.
+            let ok = unsafe {
+                self.native(GET_CLOSEST_PED, &[place[0], place[1], float_slot(radius), 1, 1, found.address(), 0, 0, 0, 0])
+            }?[0] & 0xFF;
+            if ok != 0 && found.0[0] != 0 && found.0 != me {
+                return Ok(found.0);
+            }
+        }
+        Err(format!("nobody within {NEAR_RADIUS} m"))
     }
 
     /// The colour filter the menu has ([`FILTER`], [`FILTER_STRENGTH`]) given to the title: Off clears it.
@@ -1368,6 +2030,11 @@ impl Game {
                 }
             }
         }
+        // The title's own wanted limit held at 0 too (missions set it again), so no level shows at all.
+        if never && frame.is_multiple_of(30) && self.natives.find(SET_MAX_WANTED_LEVEL).is_some() {
+            // SAFETY: forwarded from this function's contract.
+            let _ = unsafe { self.perform(&Request::Act { id: "player.max_wanted", arg: 1 }, frame) };
+        }
         if WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY {
             WORLD_AT.store(frame, Ordering::Relaxed);
             // SAFETY: forwarded from this function's contract.
@@ -1379,6 +2046,26 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             if let Err(why) = unsafe { self.perform(&Request::God(true), frame) } {
                 log(&format!("update {frame}: god mode kept up: {why}"));
+            }
+        }
+        // What noclip let go of loses its invincibility once it lands (or 8 seconds on), unless god mode keeps it.
+        let landing = *LANDING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ent, rider, until)) = landing
+            && frame.is_multiple_of(10)
+        {
+            // SAFETY: forwarded from this function's contract.
+            let flying = unsafe { self.native(IS_ENTITY_IN_AIR, &ent) }.is_ok_and(|o| o[0] & 0xFF != 0);
+            if !flying || frame >= until {
+                let car_god = keep_index("vehicle.god").is_some_and(|i| KEEP.load(Ordering::Relaxed) & 1 << i != 0);
+                for (e, kept_on) in [(Some(ent), rider.is_some() && car_god), (rider, false)] {
+                    let Some(e) = e else { continue };
+                    let god = kept_on || (rider.is_none() || Some(e) == rider) && GOD.load(Ordering::Relaxed);
+                    if !god {
+                        // SAFETY: as above.
+                        let _ = unsafe { self.native(SET_ENTITY_INVINCIBLE, &[e[0], e[1], 0]) };
+                    }
+                }
+                *LANDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         let kept = KEEP.load(Ordering::Relaxed);
@@ -1435,6 +2122,8 @@ fn work_waits(frame: u64) -> bool {
         || KEEP.load(Ordering::Relaxed) & frame_mask() != 0
         || (KEEP.load(Ordering::Relaxed) != 0 && frame >= KEEP_AT.load(Ordering::Relaxed) + KEEP_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
+        || (frame.is_multiple_of(10) && LANDING.try_lock().is_ok_and(|l| l.is_some()))
+        || frame.is_multiple_of(3000)
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -1583,6 +2272,9 @@ fn value(id: &str) -> Option<Value> {
         "player.move_rate" => Value::Number(rounded(f32::from_bits(MOVE_RATE.load(Ordering::Relaxed)))),
         "vehicle.top_speed" => Value::Number(rounded(f32::from_bits(TOP_SPEED.load(Ordering::Relaxed)))),
         "misc.filter" => Value::Index(FILTER.load(Ordering::Relaxed)),
+        "vehicle.power" => Value::Number(rounded(f32::from_bits(POWER.load(Ordering::Relaxed)))),
+        "weapons.impact" => Value::Index(IMPACT.load(Ordering::Relaxed)),
+        "world.gravity" => Value::Index(GRAVITY.load(Ordering::Relaxed)),
         "misc.filter_strength" => Value::Number(rounded(f32::from_bits(FILTER_STRENGTH.load(Ordering::Relaxed)))),
         "weather.wind" => Value::Bool(game.weather().is_some_and(|w| w.hashes.get(w.next as usize) == Some(&WEATHER_HURRICANE))),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
@@ -1649,6 +2341,27 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Request::Act { id: "weapons.remove", arg: u64::from(FISTS_OR_KNIFE) },
             "Asked for fists (or a knife) only.".into(),
         ),
+        ("vehicle.power", Value::Number(times)) => {
+            let times = (times as f32).clamp(1.0, 50.0);
+            POWER.store(times.to_bits(), Ordering::Relaxed);
+            let on = times > 1.0;
+            set_kept("vehicle.power", on);
+            asked(
+                Request::Keep { index: keep_index("vehicle.power").unwrap_or(0), on },
+                if on { format!("Engine power x{times:.0} while you drive.") } else { "Engine power back to the vehicle's own.".into() },
+            )
+        }
+        ("weapons.impact", Value::Index(choice)) => {
+            let choice = choice.min(IMPACTS.len() - 1);
+            IMPACT.store(choice, Ordering::Relaxed);
+            set_kept("weapons.impact", choice != 0);
+            Ok(Some(format!("Impact rounds: {}.", IMPACTS[choice])))
+        }
+        ("world.gravity", Value::Index(choice)) => {
+            let choice = choice.min(GRAVITIES.len() - 1);
+            GRAVITY.store(choice, Ordering::Relaxed);
+            asked(Request::Act { id: "world.gravity", arg: choice as u64 }, format!("Gravity: {}.", GRAVITIES[choice]))
+        }
         ("player.move_rate", Value::Number(rate)) => {
             MOVE_RATE.store((rate as f32).clamp(0.2, 1.15).to_bits(), Ordering::Relaxed);
             Ok(Some("Fast run uses this rate while it is on.".into()))
@@ -1687,6 +2400,9 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("player.never_wanted", Value::Bool(on)) => {
             NEVER_WANTED.store(on, Ordering::Relaxed);
             save();
+            if game.natives.find(SET_MAX_WANTED_LEVEL).is_some() {
+                ask(Request::Act { id: "player.max_wanted", arg: u64::from(on) });
+            }
             Ok(Some(if on { "The wanted level is cleared whenever it rises." } else { "The wanted level is the title's again." }.into()))
         }
         ("time.hour", Value::Number(hour)) => {
@@ -1725,6 +2441,17 @@ fn rounded(v: f32) -> f64 {
     (f64::from(v) * 100.0).round() / 100.0
 }
 
+/// Sets a kept toggle's bit in [`KEEP`] (no save: see [`UNSAVED`]).
+fn set_kept(id: &str, on: bool) {
+    if let Some(index) = keep_index(id) {
+        if on {
+            KEEP.fetch_or(1 << index, Ordering::Relaxed);
+        } else {
+            KEEP.fetch_and(!(1 << index), Ordering::Relaxed);
+        }
+    }
+}
+
 /// Where a kept toggle is in [`KEEPS`].
 fn keep_index(id: &str) -> Option<usize> {
     KEEPS.iter().position(|(keep, _)| *keep == id)
@@ -1751,7 +2478,7 @@ fn toggles_now() -> Vec<(&'static str, bool)> {
         ("time.system", CLOCK_SYNC.load(Ordering::Relaxed)),
     ]
     .into_iter()
-    .chain(KEEPS.iter().enumerate().map(|(i, (id, _))| (*id, kept & 1 << i != 0)))
+    .chain(KEEPS.iter().enumerate().filter(|(_, (id, _))| !UNSAVED.contains(id)).map(|(i, (id, _))| (*id, kept & 1 << i != 0)))
     .collect()
 }
 
@@ -1787,7 +2514,7 @@ fn restore() {
             "player.never_wanted" => NEVER_WANTED.store(true, Ordering::Relaxed),
             "time.system" => CLOCK_SYNC.store(true, Ordering::Relaxed),
             id => {
-                if let Some(index) = keep_index(id) {
+                if let Some(index) = keep_index(id).filter(|_| !UNSAVED.contains(&id)) {
                     KEEP.fetch_or(1 << index, Ordering::Relaxed);
                 }
             }
@@ -1958,6 +2685,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn noclip_moves_along_the_aim_and_up() {
+        // Looking north (yaw 0, level): forward is +y, right is +x.
+        let aim = aim_direction([0.0, 0.0, 0.0], true);
+        let p = noclip_step([0.0; 3], aim, 0.0, [1.0, 1.0, 1.0], 2.0);
+        assert!((p[0] - 2.0).abs() < 1e-5 && (p[1] - 2.0).abs() < 1e-5 && (p[2] - 2.0).abs() < 1e-5, "{p:?}");
+        assert_eq!(noclip_step([1.0, 2.0, 3.0], aim, 0.0, [0.0; 3], 5.0), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn esp_asks_about_the_player_and_two_rings_within_its_range() {
+        let samples = esp_samples([10.0, 20.0, 5.0]);
+        assert_eq!(samples.len(), 21);
+        assert_eq!(samples[0].0, [10.0, 20.0, 5.0]);
+        for (at, radius) in samples {
+            let out = ((at[0] - 10.0).powi(2) + (at[1] - 20.0).powi(2)).sqrt();
+            assert!(out + radius <= ESP_RANGE, "{out} + {radius}");
+        }
+    }
+
+    #[test]
+    fn the_overlay_draws_a_box_per_mark_and_only_what_is_on() {
+        use larp_menu::overlay::Cmd;
+        assert!(overlay_cmds(1920.0, &[], false, f32::NAN).is_empty());
+        let mark = Mark { top: [0.5, 0.4], bottom: [0.5, 0.6], metres: 12.0 };
+        let cmds = overlay_cmds(1920.0, &[mark], true, 10.0);
+        let rects = cmds.iter().filter(|c| matches!(c, Cmd::Rect { .. })).count();
+        assert_eq!(rects, 4 + 2, "four sides and the crosshair's two bars");
+        let texts: Vec<&str> = cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["12 m", "36 km/h  22 mph"]);
+    }
+
+    #[test]
     fn names_hash_as_the_title_hashes_them() {
         assert_eq!(joaat("a"), 0xca2e9442);
         // The two weather names the title's own code asks for by hash.
@@ -2118,7 +2877,7 @@ mod tests {
         assert!(matches!(filter.kind, larp_menu::model::Kind::Choice(names) if names.len() == FILTERS.len()));
         // Every id held each update is a kept toggle, and the bits fit the mask.
         assert_eq!(frame_mask().count_ones() as usize, EVERY_FRAME.len());
-        assert!(KEEPS.len() <= 32);
+        assert!(KEEPS.len() <= 64);
         let mut ids: Vec<&str> = KEEPS.iter().chain(&ACTS).map(|(id, _)| *id).collect();
         ids.sort_unstable();
         ids.dedup();

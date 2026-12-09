@@ -89,7 +89,13 @@ pub enum Input {
     Right,
     Select,
     Back,
+    /// Ten items up or down (stopping at the first and the last).
+    PageUp,
+    PageDown,
 }
+
+/// How far Page Up and Page Down move the cursor.
+const PAGE_JUMP: usize = 10;
 
 /// Where the cursor is on one page of the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +259,19 @@ impl Menu {
                 c.selected = match input {
                     Input::Up => (c.selected + count - 1) % count,
                     _ => (c.selected + 1) % count,
+                };
+                self.scroll_to_selection();
+                self.message = None;
+                true
+            }
+            Input::PageUp | Input::PageDown => {
+                if count == 0 {
+                    return false;
+                }
+                let c = self.cursor_mut();
+                c.selected = match input {
+                    Input::PageUp => c.selected.saturating_sub(PAGE_JUMP),
+                    _ => (c.selected + PAGE_JUMP).min(count - 1),
                 };
                 self.scroll_to_selection();
                 self.message = None;
@@ -502,6 +521,28 @@ mod tests {
         assert!(m.is_open());
         assert!(m.handle(Input::Toggle, &mut b));
         assert!(!m.is_open());
+    }
+
+    #[test]
+    fn page_keys_jump_ten_and_stop_at_the_ends() {
+        const IDS: [&str; 25] = [
+            "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13", "i14", "i15",
+            "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24",
+        ];
+        let mut b = Fake::default();
+        let items = IDS.iter().map(|&id| Item::new(id, id, "", Kind::Action)).collect();
+        let mut m = Menu::new(vec![Page { title: "P", items }], 8);
+        m.handle(Input::Toggle, &mut b);
+        let at = |m: &Menu| m.selected().unwrap().id;
+        for want in ["i10", "i20", "i24", "i24"] {
+            assert!(m.handle(Input::PageDown, &mut b));
+            assert_eq!(at(&m), want);
+        }
+        for want in ["i14", "i4", "i0"] {
+            assert!(m.handle(Input::PageUp, &mut b));
+            assert_eq!(at(&m), want);
+        }
+        assert!(b.done.is_empty(), "jumping runs nothing");
     }
 
     #[test]

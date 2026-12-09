@@ -1501,8 +1501,10 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+/// texture leaves the table before it is freed. Several can share an
+/// address (placed resources aliasing one heap's memory), newest last: one
+/// kept per address lost the older when the newer was freed.
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
@@ -1537,8 +1539,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    targets.get(&(r.data() as u64))?.iter().rev().map(|&o| o as This).find(|&o| same_shape(&resource(o).desc, &r.desc))
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -1595,11 +1596,8 @@ pub(crate) fn cast_at(
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)? as This;
+        let written = targets.get(&address)?.iter().rev().map(|&o| o as This).find(|&o| crate::formatviews::pair(resource(o).desc.format, format))?;
         let w = &resource(written).desc;
-        if !crate::formatviews::pair(w.format, format) {
-            return None;
-        }
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
             return Some(Err(Left::Shape));
         }
@@ -2192,6 +2190,11 @@ impl HostTexture {
     pub(crate) fn take_list_write(&self) -> bool {
         self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        HostTexture::new(texture, 0)
+    }
 }
 
 impl Drop for HostTexture {
@@ -2604,7 +2607,9 @@ fn hand_out_resource(
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+                .entry(resource.data() as u64)
+                .or_default()
+                .push(at);
             object_changed(resource.data() as u64);
         }
     }
@@ -2659,8 +2664,14 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                let this = std::ptr::from_ref::<Resource>(self) as usize;
+                if let Some(objects) = targets.get_mut(&at)
+                    && let Some(i) = objects.iter().position(|&o| o == this)
+                {
+                    objects.remove(i);
+                    if objects.is_empty() {
+                        targets.remove(&at);
+                    }
                     object_changed(at);
                 }
             }

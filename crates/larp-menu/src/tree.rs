@@ -23,10 +23,17 @@ const MISC: usize = 9;
 const SETTINGS: usize = 10;
 const DISPLAY: usize = 11;
 const MENU: usize = 12;
+const NPC: usize = 13;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Larp's own, and the mods' pages follow it.
-pub const MODS: usize = MENU + 1;
+pub const MODS: usize = NPC + 1;
+
+/// What a shot does where it lands (the game side's `IMPACTS`, in its order).
+const IMPACTS: [&str; 5] = ["Off", "Explosive", "Fire", "Teleport", "One-hit kill"];
+
+/// World gravity levels (the game side's `GRAVITIES`, in its order).
+const GRAVITIES: [&str; 4] = ["Normal", "Low", "Very low", "None"];
 
 /// Frame-rate caps offered: the title's own pace, frames a second, none.
 const CAPS: [&str; 8] = ["Game", "30", "40", "60", "90", "120", "144", "None"];
@@ -78,7 +85,7 @@ pub fn pages() -> Vec<Page> {
             title: "",
             items: Vec::new()
         };
-        MENU + 1
+        NPC + 1
     ];
     pages[MAIN] = Page {
         title: "Main menu",
@@ -185,6 +192,11 @@ pub fn pages() -> Vec<Page> {
                 "Others cannot see the player.",
             ),
             toggle(
+                "player.noclip",
+                "Noclip",
+                "Fly through anything, on foot or in a vehicle: W S A D where the camera looks, Space or E up, Ctrl or Q down, Shift fast.",
+            ),
+            toggle(
                 "player.no_ragdoll",
                 "No ragdoll",
                 "The player does not fall over.",
@@ -250,6 +262,19 @@ pub fn pages() -> Vec<Page> {
                 "Seatbelt",
                 "Never thrown through the windscreen.",
             ),
+            toggle("visuals.speedometer", "Speedometer", "Your speed on screen while you drive."),
+            Item::new(
+                "vehicle.power",
+                "Engine power",
+                "More acceleration for the vehicle you drive (1x: its own).",
+                Kind::Number {
+                    min: 1.0,
+                    max: 50.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "x",
+                },
+            ),
         ],
     };
     pages[SPAWN] = Page {
@@ -313,6 +338,12 @@ pub fn pages() -> Vec<Page> {
                 "Remove all weapons",
                 "Fists (or a knife) only.",
             ),
+            Item::new(
+                "weapons.impact",
+                "Impact rounds",
+                "What your shots do where they land: explode, start a fire, take you there, or kill in one hit.",
+                Kind::Choice(&IMPACTS),
+            ),
         ],
     };
     pages[WORLD] = Page {
@@ -343,6 +374,10 @@ pub fn pages() -> Vec<Page> {
             toggle("world.flee", "Everyone flees", "People run from you."),
             action("world.clear_area", "Clear area", "Vehicles and people within 50 m gone."),
             action("world.stop_fires", "Put out fires", "Fires within 50 m out."),
+            page("go.npc", "Nearby person", "Make the person nearest you flee, fight, freeze or vanish.", NPC),
+            Item::new("world.gravity", "Gravity", "The whole world's gravity.", Kind::Choice(&GRAVITIES)),
+            action("world.lightning", "Lightning strike", "A lightning flash and thunder, now."),
+            action("world.clean", "Clean up blood", "Blood and scorch marks within 50 m gone."),
         ],
     };
     pages[TIME] = Page {
@@ -409,7 +444,8 @@ pub fn pages() -> Vec<Page> {
                 "Saved position",
                 "Back to the remembered place.",
             ),
-            action("teleport.forward", "Forward 10 m", "A short hop forward."),
+            action("teleport.forward", "Forward 1 m", "A short hop forward."),
+            action("teleport.undo", "Undo teleport", "Back to where you were before the last teleport."),
             action("teleport.clear_waypoint", "Remove waypoint", "Take the waypoint off the map."),
             action(
                 "teleport.vice",
@@ -438,6 +474,8 @@ pub fn pages() -> Vec<Page> {
                 Kind::Choice(&CAPS),
             ),
             toggle("misc.no_shake", "No camera shake", "The camera never shakes."),
+            toggle("visuals.esp", "ESP", "A box and the distance over every person within 120 m."),
+            toggle("visuals.crosshair", "Crosshair", "A crosshair at the middle of the screen."),
             Item::new(
                 "misc.filter",
                 "Colour filter",
@@ -510,6 +548,19 @@ pub fn pages() -> Vec<Page> {
                 suffix: "x",
             },
         )],
+    };
+    pages[NPC] = Page {
+        title: "Nearby person",
+        items: vec![
+            action("npc.flee", "Flee", "The person nearest you (30 m) runs from you."),
+            action("npc.attack", "Attack you", "The person nearest you fights you."),
+            action("npc.hands_up", "Hands up", "The person nearest you puts their hands up for 10 seconds."),
+            action("npc.cower", "Cower", "The person nearest you cowers for 10 seconds."),
+            action("npc.freeze", "Freeze", "The person nearest you cannot move."),
+            action("npc.unfreeze", "Unfreeze", "The person nearest you can move again."),
+            action("npc.kill", "Kill", "The person nearest you dies."),
+            action("npc.delete", "Remove", "The person nearest you is gone."),
+        ],
     };
     pages
 }

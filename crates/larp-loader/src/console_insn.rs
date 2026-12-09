@@ -715,8 +715,9 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 }
 
 /// The end of the writable region that holds `at`, or None if `at` may not
-/// be written. Writable: committed, read-write or execute-read-write (a
-/// caching modifier aside; a guard page is not). Asks Windows only when the
+/// be written. Writable: committed, read-write, execute-read-write or
+/// copy-on-write (the title image's data section: a write makes the page
+/// private) (a caching modifier aside; a guard page is not). Asks Windows only when the
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
@@ -731,7 +732,8 @@ fn writable_end(at: u64) -> Option<u64> {
     }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
+    if info.State != MEM_COMMIT
+        || !matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)
     {
         return None;
     }

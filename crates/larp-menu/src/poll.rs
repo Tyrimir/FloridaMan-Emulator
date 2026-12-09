@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::input::{KEYS, VK_MENU, needs_alt};
 
@@ -18,6 +19,18 @@ pub fn focused() -> bool {
         GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
         process == GetCurrentProcessId()
     }
+}
+
+/// The width over the height of the window in front, when it is one of this process's.
+pub fn window_aspect() -> Option<f32> {
+    if !focused() {
+        return None;
+    }
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: a plain query into a RECT of ours.
+    let ok = unsafe { GetClientRect(GetForegroundWindow(), &mut r) } != 0;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    (ok && w > 0 && h > 0).then(|| w as f32 / h as f32)
 }
 
 /// Whether virtual key `vk` is down.

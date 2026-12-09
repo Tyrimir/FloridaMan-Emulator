@@ -37,6 +37,8 @@ callbacks run on the mods' own thread, never on the menu's.
 | Left, Right or numpad 4, 6 | d-pad Left, Right | change a number or an option |
 | Enter or numpad 5 | A | select: open a page, flip a toggle, run an action |
 | Backspace or numpad 0 | B | back; on the first page, close |
+| Page Up, Page Down | | ten items up or down |
+| Alt with W, S, A, D | | move, as the arrows (W, S, A, D alone still walk while the menu is open, and the mouse still turns the camera) |
 
 The menu reads the keys only while one of the runtime's windows is in front, and the pads through XInput. While it is
 open those keys are kept from the title (`gameinput.rs`, and so from the stand-in pad the keyboard drives in
@@ -129,6 +131,14 @@ title's own thread, at the place where the title runs its own cheats; a thread o
 | Weather, Strong wind | the title's HURRICANE type, forced as Weather forces one |
 | Teleport, To waypoint / Remove waypoint | IS_WAYPOINT_ACTIVE, _GET_WAYPOINT_COORDS, SET_ENTITY_COORDS (the vehicle too); SET_WAYPOINT_OFF |
 | Misc, No camera shake / Colour filter (+ strength, keep) / Clear screen effects / Next radio station | STOP_GAMEPLAY_CAM_SHAKING, SET_TRANSITION_TIMECYCLE_MODIFIER with the patch presets' modifiers, ANIMPOSTFX_STOP_ALL and CLEAR_TIMECYCLE_MODIFIER, SKIP_RADIO_FORWARD |
+| Player, God mode / Never wanted (more) / Vehicle, Indestructible (more) | also SET_ENTITY_CAN_BE_DAMAGED; SET_MAX_WANTED_LEVEL 0 (the title's own limit put back when off); SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED and SET_VEHICLE_TYRES_CAN_BURST |
+| Player, Noclip | each update: FREEZE_ENTITY_POSITION, SET_ENTITY_COLLISION off, SET_ENTITY_COORDS where the keys moved it along GET_GAMEPLAY_CAM_ROT, SET_ENTITY_HEADING; SET_ENTITY_ALPHA see-through; invincible until it lands after |
+| Vehicle, Engine power / Speedometer | SET_VEHICLE_CHEAT_POWER_INCREASE each update; GET_ENTITY_SPEED on the overlay |
+| Weapons, Impact rounds | IS_PED_SHOOTING, a line probe along the camera's aim (START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, GET_SHAPE_TEST_RESULT), then ADD_EXPLOSION, START_SCRIPT_FIRE, SET_ENTITY_COORDS or SET_ENTITY_HEALTH 0 there |
+| World, Gravity / Lightning strike / Clean up blood | SET_GRAVITY_LEVEL 0 to 3; FORCE_LIGHTNING_FLASH; REMOVE_DECALS_IN_RANGE 50 m |
+| World, Nearby person (page) | GET_CLOSEST_PED within 30 m, then TASK_FLEE_PED, TASK_COMBAT_PED, TASK_HANDS_UP, TASK_COWER (with SET_BLOCKING_OF_NON_TEMPORARY_EVENTS and SET_PED_KEEP_TASK), FREEZE_ENTITY_POSITION, SET_ENTITY_HEALTH 0, or SET_ENTITY_AS_MISSION_ENTITY and DELETE_PED |
+| Teleport, Undo teleport | the place before the last teleport, back through SET_ENTITY_COORDS |
+| Misc, ESP / Crosshair | GET_CLOSEST_PED at 21 places around the player every 15 updates (not GET_PED_NEARBY_PEDS: it needs a script context this hook lacks, and faulted), GET_SCREEN_COORD_FROM_WORLD_COORD for each head and feet every other; drawn on the overlay by a thread of ours, twenty times a second while on |
 
 The teleports pass SET_ENTITY_COORDS (true, false, false, false, -1) as the reference trainer does: with the first
 flag false the native ends the ped's tasks, and repeated quickly that faulted in the title.

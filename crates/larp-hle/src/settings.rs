@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use larp_game::hooks::SettingsManager;
+use larp_game::hooks::{FrameInterval, SettingsManager};
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
@@ -56,18 +56,16 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
-    /// The environment's value, when a variable fixes the option: its text
-    /// and the number.
+    /// The environment's value, when a variable gives the option one: its
+    /// text and the number. A default only: a value picked in the menu or the
+    /// file wins over it ([`Opt::written`]).
     env: Option<(String, f64)>,
 }
 
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        self.running.map(|i| self.def.choices[i].value).or_else(|| self.env.as_ref().map(|e| e.1))
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -163,14 +161,25 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The key of the option whose value the world LOD scale is held at
+/// ([`lod_scale_once`]): `object_detail_distance`, `lod_scale` before #2309
+/// renamed it (the file's old key is read as this one,
+/// `larp_game::settings`).
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
-/// [`lod_scale_once`] puts the asked value back.
+/// [`lod_scale_once`] puts the asked value back. Set at each of the title's
+/// applies ([`applying`]) and when a live change is handed over
+/// ([`asking`]), which the title's set may take as no change (no apply
+/// follows then).
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Where the title keeps its frame interval and the frames that carry it
+/// (the table's; unset until `apps/larp` `hooks.rs` `settings` installed it).
+static FRAME_INTERVAL: std::sync::OnceLock<IntervalPlaces> = std::sync::OnceLock::new();
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
@@ -191,6 +200,15 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by every test that installs [`STATE`] or reads or writes the LOD
+/// hold's globals ([`LOD_WANT`], [`LOD_SCALE_AT`], [`QUEUED`]): the test
+/// harness runs tests on parallel threads, and these are the process's.
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: Mutex<()> = Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -436,7 +454,11 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 
 /// The menu's own file as key and value.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = read_text(&menu_path(settings)).unwrap_or_default();
+    let path = menu_path(settings);
+    let text = read_text(&path).unwrap_or_else(|e| {
+        note_unread(&path, &e);
+        String::new()
+    });
     text.lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
@@ -482,6 +504,156 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod frame_interval_tests {
+    use super::{
+        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, restamp_begun,
+        title_interval_us,
+    };
+
+    #[test]
+    fn the_interval_is_the_titles_own_for_every_cap() {
+        // As the title's apply makes it: 1000000 / cap in f32, cut.
+        assert_eq!(title_interval_us(30), 33_333);
+        assert_eq!(title_interval_us(40), 25_000);
+        assert_eq!(title_interval_us(60), 16_666);
+        // No cap and caps above 1000 are 1000 frames a second.
+        assert_eq!(title_interval_us(0), 1_000);
+        assert_eq!(title_interval_us(5_000), 1_000);
+    }
+
+    #[test]
+    fn the_global_and_the_frames_in_flight_hold_the_blocks_cap_before_the_apply() {
+        let target = SETTINGS
+            .iter()
+            .find(|d| d.key == "frame_rate")
+            .unwrap()
+            .target;
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // A ring of 4 records of 8 u32, the interval third in each; frame 6
+        // begun (record 2), frame 5 in flight (record 1), 7 next.
+        let mut global = 33_333u32;
+        let mut ring = [[33_333u32; 8]; 4];
+        let mut ids = [6u64, 5u64, 7u64];
+        let at = IntervalPlaces {
+            global: &raw mut global as usize,
+            ring: ring.as_mut_ptr() as usize,
+            ring_len: 4,
+            record_size: 32,
+            interval_in_record: 8,
+            ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+            next_id: &raw mut ids[2] as usize,
+        };
+        // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`.
+        unsafe {
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 16_666);
+        assert_eq!(ring[2][2], 16_666);
+        assert_eq!(ring[1][2], 16_666);
+        // Other records and fields are left as they were.
+        assert_eq!(ring[0][2], 33_333);
+        assert_eq!(ring[3][2], 33_333);
+        assert_eq!(ring[2][1], 33_333);
+        // Frame 7 bumped the next id but has not published itself as
+        // begun (the title's begin does that last), and frame 4 is still in
+        // flight: 4 to 7 all take the new cap, records 0 to 3.
+        // SAFETY: as above.
+        unsafe {
+            (at.ids[1] as *mut u64).write(4);
+            (at.next_id as *mut u64).write(8);
+            put(block, target, 40.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 25_000);
+        assert!(ring.iter().all(|r| r[2] == 25_000));
+        // Never more than the ring holds: frame 1 in flight with 9 next
+        // stamps only 5 to 8 (all four records, each once).
+        // SAFETY: as above.
+        unsafe {
+            (at.ids[1] as *mut u64).write(1);
+            (at.next_id as *mut u64).write(9);
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert!(ring.iter().all(|r| r[2] == 16_666));
+        // No frames yet (all ones, next 0): only the global; the records stay.
+        // SAFETY: as above.
+        unsafe {
+            for id in at.ids {
+                (id as *mut u64).write(u64::MAX);
+            }
+            (at.next_id as *mut u64).write(0);
+            put(block, target, 30.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 33_333);
+        assert_eq!(ring[2][2], 16_666);
+    }
+
+    /// The interleaving the apply's scan alone cannot see: the title's begin
+    /// of frame 3 reads the old global and is paused before it bumps the next
+    /// id; the apply writes the new global and scans (the next id is still 3,
+    /// so frame 3 is not among the records); the begin resumes, bumps the id
+    /// and stamps the old interval. Its detour then reads the new global and
+    /// puts the record right. Also the begin paused after the bump: the scan
+    /// stamps the record, the begin overwrites it, its detour restores it.
+    #[test]
+    fn a_begin_paused_across_the_apply_is_put_right_by_its_own_detour() {
+        let target = SETTINGS
+            .iter()
+            .find(|d| d.key == "frame_rate")
+            .unwrap()
+            .target;
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        let mut global = 33_333u32;
+        let mut ring = [[33_333u32; 8]; 4];
+        let mut ids = [2u64, 2u64, 3u64];
+        let at = IntervalPlaces {
+            global: &raw mut global as usize,
+            ring: ring.as_mut_ptr() as usize,
+            ring_len: 4,
+            record_size: 32,
+            interval_in_record: 8,
+            ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+            next_id: &raw mut ids[2] as usize,
+        };
+        let record3 = at.record_interval(3).unwrap() as *mut u32;
+        // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`;
+        // the writes below are the title's begin's.
+        unsafe {
+            // Paused before the bump: the begin holds the old global.
+            let cached = (at.global as *const u32).read();
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+            assert_eq!(ring[2][2], 16_666, "the scan stamps frame 2");
+            (at.next_id as *mut u64).write(4);
+            record3.write(cached);
+            assert_eq!(record3.read(), 33_333, "the begin stamped the old interval");
+            restamp_begun(&at, 3);
+            assert_eq!(record3.read(), 16_666, "its detour put it right");
+
+            // Paused after the bump (frame 4, next id 5 already): the scan
+            // stamps it, the begin overwrites it, its detour restores it.
+            let record4 = at.record_interval(4).unwrap() as *mut u32;
+            let cached = (at.global as *const u32).read();
+            (at.next_id as *mut u64).write(5);
+            put(block, target, 40.0);
+            frame_interval_ahead(block, target, &at);
+            assert_eq!(record4.read(), 25_000, "the scan stamps frame 4");
+            record4.write(cached);
+            restamp_begun(&at, 4);
+            assert_eq!(record4.read(), 25_000, "its detour put it right");
+
+            // No frame begun (all ones): nothing written.
+            restamp_begun(&at, u64::MAX);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -567,8 +739,28 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
-/// Writes the file's text, through a new file put in its place.
+/// Files that are there but could not be read at the start (a sharing
+/// violation from an antivirus or a sync tool): written from nothing they
+/// would lose every line but the one changed, so [`save`] leaves them be
+/// for this run.
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Notes `path` as [`UNREAD`] when `e` is not that it is missing.
+fn note_unread(path: &Path, e: &std::io::Error) {
+    if e.kind() != std::io::ErrorKind::NotFound {
+        let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+        if !unread.iter().any(|p| p == path) {
+            unread.push(path.to_owned());
+        }
+    }
+}
+
+/// Writes the file's text, through a new file put in its place; not a file
+/// that could not be read ([`UNREAD`]).
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    if UNREAD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path) {
+        return Err(std::io::Error::other("it could not be read at the start, so it is not written over this run"));
+    }
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
@@ -583,15 +775,10 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     for o in &s.opts {
-        if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
-                return Some(size_of(v));
-            }
+        if matches!(o.def.target, Target::OutputSize { .. })
+            && let Some(v) = o.written()
+        {
+            return Some(size_of(v));
         }
     }
     None
@@ -616,9 +803,10 @@ pub fn load(path: PathBuf) {
         }
         Err(e) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
+                "settings: {} not read ({e}), the defaults are used and the file is not written this run",
                 path.display()
             );
+            note_unread(&path, &e);
             String::new()
         }
     };
@@ -721,8 +909,8 @@ pub fn load(path: PathBuf) {
             larp_gpu::set_present_size(width, height);
         }
         let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (_, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (Some((_, v)), None) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -774,13 +962,172 @@ pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// Where the title keeps its frame interval and the frames that carry it, in
+/// the image mapped at `base` (`larp_game::hooks::FrameInterval`).
+pub fn frame_interval_at(base: usize, f: &FrameInterval) {
+    let _ = FRAME_INTERVAL.set(IntervalPlaces {
+        global: base + f.global,
+        ring: base + f.ring,
+        ring_len: f.ring_len,
+        record_size: f.record_size,
+        interval_in_record: f.interval_in_record,
+        ids: [base + f.begun_id, base + f.shown_id],
+        next_id: base + f.next_id,
+    });
+}
+
+/// [`FrameInterval`]'s places as addresses in the running image.
+#[derive(Debug, Clone, Copy)]
+struct IntervalPlaces {
+    global: usize,
+    ring: usize,
+    ring_len: usize,
+    record_size: usize,
+    interval_in_record: usize,
+    ids: [usize; 2],
+    next_id: usize,
+}
+
+impl IntervalPlaces {
+    /// Where the interval stamped into frame `id`'s record is; `None` for no
+    /// frame (all ones) or an empty ring.
+    fn record_interval(&self, id: u64) -> Option<usize> {
+        if id == u64::MAX || self.ring_len == 0 {
+            return None;
+        }
+        let slot = (id % self.ring_len as u64) as usize;
+        Some(self.ring + slot * self.record_size + self.interval_in_record)
+    }
+
+    /// Stamps `want` into the record of every frame begun before `next` (the
+    /// title's next frame id) that can still be in flight: from the oldest of
+    /// the frame begun last and the frame in flight, up to `next - 1`, which
+    /// may be a frame whose begin has not published its id yet, and never
+    /// more than the ring holds. Whether every one held `want` already.
+    ///
+    /// # Safety
+    /// `self` must be the places of the running title (or of memory laid out
+    /// as them).
+    unsafe fn stamp_in_flight(&self, next: u64, want: u32) -> bool {
+        if next == 0 || next == u64::MAX {
+            return true;
+        }
+        let newest = next - 1;
+        // SAFETY: the title's frame ids (u64), by contract.
+        let oldest = self
+            .ids
+            .iter()
+            .map(|&at| unsafe { (at as *const u64).read_volatile() })
+            .filter(|&id| id <= newest)
+            .fold(newest, u64::min)
+            .max(next.saturating_sub(self.ring_len as u64));
+        let mut held = true;
+        for id in oldest..=newest {
+            let Some(p) = self.record_interval(id) else { continue };
+            let p = p as *mut u32;
+            // SAFETY: an aligned u32 in the title's ring, by contract.
+            unsafe {
+                if p.read_volatile() != want {
+                    p.write_volatile(want);
+                    held = false;
+                }
+            }
+        }
+        held
+    }
+}
+
+/// The frame interval in microseconds the title's settings apply makes of a
+/// frame-rate cap: the cap at most 1000 and 0 read as 1000, 1000000 divided
+/// by it in f32 and cut to a whole number, as its code does.
+fn title_interval_us(cap: u32) -> u32 {
+    let cap = if cap == 0 { 1000 } else { cap.min(1000) };
+    (1_000_000.0f32 / cap as f32) as u32
+}
+
+/// Before the title applies `block`: the interval made from the block's
+/// frame-rate cap put in the title's global and in the records of the frames
+/// that can be in flight. At the apply the present side asks the device once
+/// for the interval of the frame in flight, whose record was stamped with the
+/// global when it began, before the apply; so without this a cap changed
+/// while the title runs reached the device only with the next change (#3556).
+///
+/// The apply of a change made in F10 runs on another thread than the title's
+/// frame begin (+0x1df4dc0), which takes no lock: it reads the global, bumps
+/// the next frame id, stamps the record, and only then publishes the id as
+/// begun. A begin can read the old global before the write here and stamp
+/// it after any scan, so the two sides meet in a store-then-load handshake:
+/// this writes the global, fences, then reads the next id and stamps every
+/// record before it; the begin's detour ([`frame_begun`]) lets the title's
+/// begin finish, fences, then reads the global and stamps the frame it just
+/// began. With a full fence on both sides at least one of them sees the
+/// other's store: either this sees the begin's next id (and stamps its
+/// record), or the begin's detour sees the new global (and stamps it
+/// itself). The present side reads the record only after the title's apply
+/// raises its flag, which is after this returns.
+///
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, and
+/// `at` the places of the running title (or of memory laid out as them).
+unsafe fn frame_interval_ahead(block: *const u8, cap_target: Target, at: &IntervalPlaces) {
+    // SAFETY: the caller's block.
+    let Some(cap) = (unsafe { get(block, cap_target) }) else {
+        return;
+    };
+    let want = title_interval_us(cap as u32);
+    // SAFETY: the title's u32 global and next frame id (u64); the records
+    // are in the title's ring. By the caller's contract.
+    unsafe {
+        let global = at.global as *mut u32;
+        if global.read_volatile() != want {
+            global.write_volatile(want);
+        }
+        // The handshake's fence: the global's store before the next id's load.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let next = (at.next_id as *const u64).read_volatile();
+        at.stamp_in_flight(next, want);
+    }
+}
+
+/// After the title's frame begin returned `id` (all ones when it began
+/// none), on its own thread: the frame's record restamped with the global
+/// as it is now, the other half of [`frame_interval_ahead`]'s handshake. The
+/// begin read the global before it bumped the next id; if an apply wrote a
+/// new one in between, after its own scan, the record holds the old interval
+/// and is put right here. Nothing is written while they agree.
+pub fn frame_begun(id: u64) {
+    if let Some(at) = FRAME_INTERVAL.get() {
+        // SAFETY: the running title's places, set from its image.
+        unsafe { restamp_begun(at, id) };
+    }
+}
+
+/// [`frame_begun`] for the places `at`.
+///
+/// # Safety
+/// `at` must be the places of the running title (or of memory laid out as
+/// them).
+unsafe fn restamp_begun(at: &IntervalPlaces, id: u64) {
+    let Some(record) = at.record_interval(id) else { return };
+    // The handshake's fence: the begin's stores before the global's load.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: the title's u32 global and an aligned u32 in its ring.
+    unsafe {
+        let now = (at.global as *const u32).read_volatile();
+        let record = record as *mut u32;
+        if record.read_volatile() != now {
+            record.write_volatile(now);
+        }
+    }
+}
+
 /// Where the title keeps its world LOD scale, in the image
 /// (`larp_game::hooks::LodScale`).
 pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the [`LOD_KEY`] option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -816,7 +1163,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the [`LOD_KEY`] option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1047,14 +1394,16 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        // A value only the environment gives is a default: put in at the first apply, then the title's own
+        // menu may change it like any of its settings.
+        match o.written().filter(|_| first || o.running.is_some()) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1083,6 +1432,10 @@ pub unsafe fn applying(block: *mut u8) {
         // SAFETY: the caller's block.
         if let Some(cap) = unsafe { get(block, o.def.target) } {
             larp_gpu::frame::set_cap(cap as u32);
+        }
+        if let Some(at) = FRAME_INTERVAL.get() {
+            // SAFETY: the caller's block; the table's places in the running title.
+            unsafe { frame_interval_ahead(block, o.def.target, at) };
         }
     }
     if first {
@@ -1125,15 +1478,26 @@ pub unsafe fn updating(manager: usize) {
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
 /// The frame's ask is also where the world LOD scale is held
-/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
-/// over still corrects the scale the title's LOD start-up or its
-/// subsystem init has replaced.
+/// ([`lod_scale_once`]): every frame, whichever way the hand-over ends, so
+/// a frame that hands nothing over still corrects the scale the title's
+/// LOD start-up or its subsystem init has replaced; and after it, so the
+/// frame that hands over a change of [`LOD_KEY`] holds the new value, not
+/// the one it replaces.
 ///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { hand_over(manager) };
     lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of a waiting change to the manager's set.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1168,6 +1532,13 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        // The hold follows the change now: the set may take it as no change
+        // (the title's block already held that value), and then no apply
+        // ([`applying`]) follows to update it, e.g. `1` to `default` with the
+        // title's own `1`.
+        if o.def.key == LOD_KEY {
+            lod_want(o.written());
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1228,8 +1599,8 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env, file, get,
+        legacy_ui_size, lod_hold, lod_say, menu, parse, put, state, test_globals,
     };
 
     #[test]
@@ -1287,13 +1658,212 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
     }
 
+    /// The option the LOD hold follows, and the index of its choice `text`.
+    fn lod_setting() -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == LOD_KEY).expect("the LOD hold's option exists")
+    }
+
+    fn lod_choice(text: &str) -> usize {
+        lod_setting().choices.iter().position(|c| c.text == text).expect("a choice of it")
+    }
+
+    fn lod_opt(pick: Pick) -> Opt {
+        Opt {
+            def: lod_setting(),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title: None,
+            env: None,
+        }
+    }
+
+    fn install(opts: Vec<Opt>, manager: Option<&'static larp_game::hooks::SettingsManager>) {
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager,
+            live: manager.is_some(),
+            applied: false,
+        });
+    }
+
+    /// The LOD hold's globals as a test found them, put back however it
+    /// ends (a panic included), so no other test sees its values.
+    struct LodGlobals(u32, usize, bool);
+
+    impl LodGlobals {
+        fn save() -> Self {
+            Self(
+                LOD_WANT.load(Ordering::Relaxed),
+                LOD_SCALE_AT.load(Ordering::Relaxed),
+                QUEUED.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl Drop for LodGlobals {
+        fn drop(&mut self) {
+            LOD_WANT.store(self.0, Ordering::Relaxed);
+            LOD_SCALE_AT.store(self.1, Ordering::Relaxed);
+            QUEUED.store(self.2, Ordering::Relaxed);
+            state().take();
+        }
+    }
+
+    /// #2309 renamed `lod_scale` to `object_detail_distance`: the hold
+    /// follows the option by that key, so the key must name an option of
+    /// the title's block that carries a scale.
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        let s = lod_setting();
+        assert_eq!(s.key, "object_detail_distance");
+        assert!(s.target.in_block());
+        for text in ["0.5", "0.75", "1"] {
+            let _ = lod_choice(text);
+        }
+        assert!(SETTINGS.iter().all(|s| s.key != "lod_scale"), "the old key is back as an option");
+    }
+
+    /// The title's apply sets what the hold wants: the option's value when
+    /// one is configured, nothing (`0`) at default.
+    #[test]
+    fn applying_sets_the_lod_want_from_object_detail_distance() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let want_after_apply = |pick: Pick| {
+            install(vec![lod_opt(pick)], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe { applying(copy.as_mut_ptr().cast::<u8>()) };
+            state().take();
+            LOD_WANT.load(Ordering::Relaxed)
+        };
+        LOD_WANT.store(0, Ordering::Relaxed);
+        assert_eq!(want_after_apply(Some(lod_choice("0.75"))), 0.75f32.to_bits());
+        assert_eq!(want_after_apply(None), 0, "default asks for nothing");
+        assert_eq!(want_after_apply(Some(lod_choice("1"))), 1.0f32.to_bits());
+    }
+
+    /// Sets made by the fake manager's set ([`fake_set`]).
+    static SETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The title's set as it answers when the block equals its current one:
+    /// no change, so no apply follows.
+    extern "system" fn fake_set(_manager: usize, _block: usize) -> u8 {
+        SETS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    /// A live change of the option in the F10 menu, handed over at the
+    /// manager's condition ([`asking`]), moves the hold at once and in the
+    /// same frame, even when the title's set takes it as no change (no
+    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
+    /// value 1, which left the hold stuck at 1 before. A frame whose
+    /// hand-over waits (the manager busy) still holds the value it had.
+    #[test]
+    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+            frame_interval: larp_game::hooks::FrameInterval {
+                global: 0,
+                ring: 0,
+                ring_len: 0,
+                record_size: 0,
+                interval_in_record: 0,
+                begun_id: 0,
+                shown_id: 0,
+                next_id: 0,
+                begin: NONE,
+            },
+        }));
+        // The manager: its vtable at +0, its flags at +8 and +9, its current
+        // block from +16. Leaked, as the title's is never freed.
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr()
+            as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        // SAFETY: the pending flag's byte of our manager.
+        let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
+        // The title's global, leaked: the hold may write it from any frame.
+        let scale: &'static std::sync::atomic::AtomicU32 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())));
+        LOD_SCALE_AT.store(scale.as_ptr() as usize, Ordering::Relaxed);
+        let held = || f32::from_bits(scale.load(Ordering::Relaxed));
+        let want = || LOD_WANT.load(Ordering::Relaxed);
+        let queue = |pick: Pick| {
+            state().as_mut().unwrap().opts[0].queued = Some(pick);
+            QUEUED.store(true, Ordering::Release);
+        };
+        let running = || state().as_ref().unwrap().opts[0].running;
+        // SAFETY: our manager, laid out as `m` says.
+        let frame = || unsafe { asking(at) };
+
+        let mut opt = lod_opt(Some(lod_choice("0.75")));
+        opt.title = Some(1.0);
+        install(vec![opt], Some(m));
+        QUEUED.store(false, Ordering::Release);
+        super::lod_want(Some(0.75));
+        // A frame with nothing to hand over still holds the scale.
+        frame();
+        assert_eq!(held(), 0.75);
+
+        // 0.75 to 0.5 while the manager is busy: nothing handed over, the
+        // old value held.
+        queue(Some(lod_choice("0.5")));
+        busy(true);
+        scale.store(1.0f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.75, "the hold runs on the frame that waits");
+        assert_eq!(want(), 0.75f32.to_bits());
+        assert!(QUEUED.load(Ordering::Acquire));
+        // Then handed over: the new value held in that frame.
+        busy(false);
+        let sets = SETS.load(Ordering::Relaxed);
+        frame();
+        assert_eq!(SETS.load(Ordering::Relaxed), sets + 1, "handed to the set");
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(running(), Some(lod_choice("0.5")));
+        assert_eq!(want(), 0.5f32.to_bits());
+        assert_eq!(held(), 0.5, "the transition frame holds the new value");
+
+        // 0.5 to 1, then 1 to default, the title's own value 1: the set sees
+        // no change, no apply follows, and the hold lets go.
+        queue(Some(lod_choice("1")));
+        frame();
+        assert_eq!(want(), 1.0f32.to_bits());
+        assert_eq!(held(), 1.0);
+        queue(None);
+        frame();
+        assert_eq!(running(), None);
+        assert_eq!(want(), 0, "default asks for nothing");
+        // The title's own LOD start-up or init now has its way.
+        scale.store(0.25f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.25);
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first.
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _held = test_globals();
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1373,5 +1943,27 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::*;
+
+    /// A settings file that is there but could not be read is not written over with only the line changed;
+    /// a missing one is written.
+    #[test]
+    fn a_file_that_could_not_be_read_is_not_saved_over() {
+        let dir = std::env::temp_dir().join(format!("larp-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let (locked, missing) = (dir.join("locked.ini"), dir.join("missing.ini"));
+        note_unread(&locked, &std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        note_unread(&missing, &std::io::Error::from(std::io::ErrorKind::NotFound));
+        let refused = save(&locked, "one = 1\n");
+        let written = save(&missing, "one = 1\n");
+        let (locked_there, missing_there) = (locked.exists(), missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused.is_err() && !locked_there);
+        assert!(written.is_ok() && missing_there);
     }
 }

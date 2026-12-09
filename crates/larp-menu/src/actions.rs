@@ -45,8 +45,8 @@ impl GameActions for NotYet {
 
 /// How long a teleport from the menu holds the player at its new place.
 const HOLD_MS: u32 = 3000;
-/// "Forward 10 m".
-const HOP_M: f32 = 10.0;
+/// "Forward 1 m".
+const HOP_M: f32 = 1.0;
 
 /// The script features through [`NotYet`], and the teleports through the
 /// runtime's player hook.
