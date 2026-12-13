@@ -51,6 +51,7 @@ macro_rules! eprint {
 mod console_insn;
 mod console_insn_rewrite;
 mod crash;
+mod crash_dump;
 mod detour;
 // The trainer menu's game actions (`LARP_GAME_ACTIONS=1`, docs/mod-menu.md): where the title's own cheat
 // system and script natives are, found by short patterns, and the once-a-frame hook they run through.

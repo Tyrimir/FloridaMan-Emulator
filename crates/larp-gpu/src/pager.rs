@@ -29,12 +29,13 @@
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
-//! buffer is a piece (the pieces' line counts those reads). It reads a
-//! piece's system copy with a copy that fails instead of faulting
-//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
-//! rectangles zeroed and not drawn (counted in the pieces' line), and one
-//! handed out again holds the next owner's bytes, as on the console. A
-//! read-back's rows (`crate::host` `read_backs`) are written to the
+//! buffer is a piece (the pieces' line counts those reads). A deferred
+//! read holds the pieces lock from checking the recorded identity through
+//! copying the vertices. A released or reissued piece leaves the rectangles
+//! zeroed and counted, even if its old system copy is still readable.
+//! This deliberately suppresses stale geometry where the console could
+//! read the next owner's bytes after reuse.
+//! A read-back's rows (`crate::host` `read_backs`) are written to the
 //! address of the title's buffer object, which for a streamed buffer is
 //! its piece's and no memory at all (`crate::pieces`).
 //!
@@ -91,6 +92,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
+
+/// Why a [`FreeSignal`] wait ended, from the condvar result: the wait ended
+/// with its predicate false (the generation moved past the starting epoch),
+/// or at the backoff deadline with the predicate still true.
+///
+/// Two limits matter, both verified by removing `notify_all` from
+/// `notify_up_to`: after a lost notification the generation has still moved
+/// (it is bumped before notifying), and `wait_timeout_while` rechecks the
+/// predicate when its inner wait times out, so it then still reports the
+/// predicate-false outcome. `WaitEnd` alone therefore cannot distinguish a
+/// prompt wake from a lost wake discovered at the deadline. The tests that
+/// prove a wake pair it with the bounded exit handshake in `ParkedWaiter`:
+/// the waiter parks far longer than the exit bound, so an exit received
+/// inside the bound can only have been ended by the predicate change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitEnd {
+    /// The wait ended with the predicate false: the generation had moved.
+    Freed,
+    /// The deadline expired with the predicate still true: the generation
+    /// had not moved, so nothing freed this wait's signal.
+    Timeout,
+}
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -166,29 +189,57 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget (or
-/// a third of dedicated memory alone when `process_budget == 0`, as when
-/// DXGI video memory figures are unavailable), else none (the title's
-/// stands). The classification is by the adapter's physical memory, not the
-/// process budget (which moves with other processes and `--card-budget`):
-/// a large card under pressure is not a small card. The title's budgets are
-/// sized for a console's memory and it asks the system nothing, so on an
-/// 8 GB card the unasked-for budget streams past what the card can hold
-/// beside the title's other memory and the layer's own heaps; a third
-/// leaves that memory its room while staying near the 2500 MB the setup
-/// guide recommends there. [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
+/// Automatic pool budget, or zero to keep the title's. The 10 GiB gate
+/// uses dedicated memory on discrete cards. On UMA that can be just a
+/// reservation, so use the WDDM local budget before --card-budget instead.
+/// The process share uses the capped budget from the same sample.
+///
+/// The title's budgets are sized for a console's memory and
+/// it asks the system nothing, so on an 8 GB card the unasked-for budget
+/// streams past what the card can hold beside the title's other memory
+/// and the layer's own heaps; a third leaves that memory its room while
+/// staying near the 2500 MB the setup guide recommends there.
+/// A discrete card whose process budget DXGI does not report (0) gets a
+/// third of its dedicated memory instead.
+///
+/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
+/// what it must show in that. It retries the refused loads without end
+/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
+/// which burns the CPU and leaves roads, faces and lights unloaded, and
+/// the run then ends at `larp-image+0x2279daa`. The same card at 2200 and
+/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
+/// past its budget by some hundreds of MB, which the system places in the
+/// PC's memory. [`lower_budget`] still only ever lowers.
+fn auto_stream_budget_for_adapter(
+    figures: Option<crate::cardmem::Figures>,
+    dedicated: u64,
+    uma: Option<bool>,
+) -> u64 {
+    let (Some(figures), Some(uma)) = (figures, uma) else {
+        return 0;
+    };
+    // A reported zero on UMA means exhaustion, even if the system budget
+    // is also zero or above the gate. Missing telemetry was handled above.
+    if uma && figures.budget == 0 {
+        return AUTO_FLOOR;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    let limit = if uma { figures.system } else { dedicated };
+    if limit == 0 || limit >= (10 << 30) {
         return 0;
     }
-    let effective = if process_budget == 0 { physical } else { process_budget.min(physical) };
-    (effective / 3) & !0xFFFF
+    let effective = if !uma && figures.budget == 0 { limit } else { figures.budget.min(limit) };
+    let third = (effective / 3) & !0xFFFF;
+    // Keep the discrete policy. On UMA even a sub-page share needs the
+    // floor, since returning zero would leave the entire title pool intact.
+    if !uma && third == 0 {
+        return 0;
+    }
+    third.max(AUTO_FLOOR)
 }
+
+/// The least automatic pool budget (a multiple of 64 KiB).
+const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -206,11 +257,13 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// Only lower a nonempty pool when a smaller, nonzero budget was selected.
+fn lower_pool_budget(own: u64, asked: u64) -> Option<u64> {
+    (asked != 0 && asked < own).then_some(asked)
+}
+
+/// The launch's explicit --stream-budget takes precedence over automatic
+/// sizing. Lower the category budgets in the same ratio as the pool.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -230,19 +283,28 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
+    let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let (asked, from, source) = if requested != 0 {
+        (requested, BUDGET_ASKED, "--stream-budget")
+    } else {
+        let Some(host) = crate::host::host() else { return };
+        let uma = host.uma_classification();
+        let dedicated = if uma == Some(false) { host.adapter_memory() } else { 0 };
+        let asked = auto_stream_budget_for_adapter(crate::cardmem::figures(), dedicated, uma);
+        if asked == 0 {
+            return;
+        }
+        let source = if uma == Some(true) {
+            "auto for this UMA adapter's WDDM memory budget"
+        } else {
+            "auto for this card's memory"
+        };
+        (asked, BUDGET_AUTO, source)
+    };
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    let Some(asked) = lower_pool_budget(own, asked) else {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
@@ -250,7 +312,7 @@ fn lower_budget() {
             source
         );
         return;
-    }
+    };
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -671,12 +733,12 @@ impl State {
             ));
             return None;
         }
+        // Lock order: pager then pieces. Finish any deferred vertex copy
+        // and invalidate its identity before decommitting or reusing the block.
+        crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -783,11 +845,11 @@ impl State {
             ));
             return FreedSlots::default();
         }
+        // As in unblock, wait for the copy before publishing free slots.
+        // A page with live siblings is immediately reusable via set_small.
+        crate::pieces::released(address, n as usize * SLOT);
+        crate::rt::released(address, n as usize * SLOT);
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return FreedSlots::single(s.gpu, longest_free(s.used).1);
@@ -883,27 +945,41 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
+    /// Waits up to `backoff` for the generation at `idx` to move past `epoch`,
+    /// calling `on_enter_wait` on the way into the wait, and reports which
+    /// happened via [`WaitEnd`]. A generation that has already moved at entry
+    /// is [`WaitEnd::Freed`] without waiting at all.
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
         epoch: u64,
         backoff: Duration,
         on_enter_wait: impl FnOnce(),
-    ) {
+    ) -> WaitEnd {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
         if self.generations[idx].load(Ordering::SeqCst) == epoch {
             on_enter_wait();
-            let (guard, _) = self
+            let (guard, timed_out) = self
                 .wait
                 .1
                 .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
+            if timed_out.timed_out() {
+                WaitEnd::Timeout
+            } else {
+                // Untimed-out means the loop saw the predicate false, i.e.
+                // the generation moved. (See [`WaitEnd`] for why this alone
+                // does not prove a *prompt* wake.)
+                debug_assert_ne!(self.generations[idx].load(Ordering::Acquire), epoch);
+                WaitEnd::Freed
+            }
         } else {
             drop(waiter);
             drop(guard);
+            WaitEnd::Freed
         }
     }
 }
@@ -958,7 +1034,7 @@ impl RefusalKind {
         }
     }
 
-    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
             Self::CpuSlots(n) => {
@@ -1012,6 +1088,28 @@ fn reset_refusal_spin() {
     }
 }
 
+/// Moves this thread's streak for `kind` onto the current generation without
+/// restoring the burst budget, but only across the caller's own advance.
+/// `gen_before` is the generation before this thread's rollback wake: when it
+/// still equals the streak's epoch, the only bump is the wake the thread's own
+/// undo just raised, and letting that bump reset the streak would leave a tight
+/// refusal loop spinning without ever parking. When a free advanced the
+/// generation before the wake (`gen_before` past the streak's epoch), that free
+/// is progress the streak owes a reset for, so the spin is left untouched and
+/// the backoff that follows restores the burst budget. A free concurrent with
+/// the wake is absorbed and the streak survives one more burst — the
+/// conservative direction for a throttle.
+fn rebase_refusal_spin(kind: RefusalKind, gen_before: u64) {
+    let epoch = kind.epoch();
+    REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        let spin = &mut spins[kind.spin_index()];
+        if spin.epoch == gen_before {
+            spin.epoch = epoch;
+        }
+    });
+}
+
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
 impl<'a> WaiterGuard<'a> {
@@ -1031,9 +1129,10 @@ impl Drop for WaiterGuard<'_> {
 /// the pool budget or arena room is exhausted (`g_xmem_pager_lock` contention
 /// and core burn). Must be called AFTER dropping [`Locked`] and [`state()`].
 /// Wakes immediately when [`free_map`] advances the matching signal.
-fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
+fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
     if backoff.is_zero() {
-        return;
+        // No wait was taken, so nothing could have been freed for it.
+        return WaitEnd::Timeout;
     }
     let epoch = kind.epoch();
     let idx = kind.spin_index();
@@ -1051,13 +1150,16 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
     });
     REFUSAL_SPIN_ACTIVE.set(true);
     if !should_wait {
-        return;
+        // Still in the fast burst: nothing was waited for, so nothing was
+        // freed for it.
+        return WaitEnd::Timeout;
     }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait)
 }
 
-fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
-    backoff_refusal_with_hook(kind, backoff, || {});
+/// [`backoff_refusal_with_hook`] without the hook, reporting how the wait ended.
+fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> WaitEnd {
+    backoff_refusal_with_hook(kind, backoff, || {})
 }
 
 fn backoff_refusal(kind: RefusalKind) {
@@ -1122,20 +1224,42 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
+        let used_before = t.used();
+        let mut freed_slots = FreedSlots::default();
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                freed_slots.merge(st.unslot(&t, at, slots_for(s), "a refused map's hand-out back"));
             } else {
+                // A block handed out in this call was never charged to the
+                // title's count (that happens only on success, below), so
+                // giving it back changes no used-based signal: the delta
+                // below, not this, decides the budget wake.
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        let freed_budget = t.used() < used_before;
         add(REFUSED_MAPS, 1);
         drop(g);
         drop(t);
+        // Rolling back can return charged bytes (a temporary small page
+        // emptied on the way back) and slot runs a parked waiter can now
+        // use. Wake exactly as `free_map` does for what actually came
+        // back, or those waiters sleep out their backoff despite room
+        // now existing.
+        // The generation before this thread's own wake, so the rebase below
+        // can tell the wake's bump from a free that advanced it earlier.
+        let gen_before_wake = refusal_kind.epoch();
+        notify_freed(freed_budget, freed_slots);
+        // The wake above is this thread's own undo, not external progress:
+        // rebase so the rollback does not restore its own burst budget, but
+        // only across the wake's own advance. A free that advanced the
+        // generation before the wake is progress the streak owes a reset for;
+        // leaving the spin untouched lets the backoff below restore it.
+        rebase_refusal_spin(refusal_kind, gen_before_wake);
         backoff_refusal(refusal_kind);
         return false;
     }
@@ -1332,7 +1456,23 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+}
+
+/// Hand-outs refused since the start, for any reason: never reset, so a
+/// reader takes differences (`crate::cardmem`'s streaming pressure).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1481,6 +1621,130 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// The shortest time between two INFO lines of content given up.
+/// The shortest time between two lines of content given up once the session's
+/// first has gone out at INFO.
+const GIVEN_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Content given up since the last line about it, so a pool losing pages shows
+/// in the log of every build (the frame line below is DEBUG only, and its own
+/// window counters are compiled out of a release build) without a line each
+/// second.
+///
+/// The first line of a session is INFO and the rest DEBUG, because giving
+/// pages back is **routine**: [`crate::streamed::placed`] discards the
+/// texture pages of every chunk it places, so a healthy pool feeding a moving
+/// camera does this constantly. Said at INFO every minute it would bury the
+/// file it is meant to help read, and it would stop meaning "something went
+/// missing". One INFO line states the fact once; the rate is what the log is
+/// for, and `LARP_LOG` can turn the rest on.
+struct GivenUp {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    /// [`crate::mips::given_up_bytes`] as of the last report.
+    seen: u64,
+    /// Bytes given up since the last line: added to at each report, said
+    /// (and reset) when the line goes out.
+    pending: u64,
+}
+
+impl GivenUp {
+    const fn new() -> Self {
+        Self { said: None, seen: 0, pending: 0 }
+    }
+
+    /// Adds one report's total and returns the bytes to say now with the
+    /// time since the last line (`None` for the first) and whether this is
+    /// the session's first line, at most once a [`GIVEN_UP_EVERY`]; the bytes
+    /// start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Option<(u64, Option<std::time::Duration>, bool)> {
+        // Saturating: the total counts from the start, so this cannot go
+        // back, but a garbage figure must not panic a debug build.
+        self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
+        // Monotonic even if two reports arrive out of order: a caller samples
+        // the total before taking the lock, so an older sample can reach
+        // `note` after a newer one. Setting `seen` backwards would make the
+        // next report count the same bytes again (a double count in a line
+        // meant to be conservative). The total only ever rises, so the larger
+        // sample is always the newer one.
+        self.seen = self.seen.max(total);
+        if self.pending == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        let first = self.said.is_none();
+        if since.is_some_and(|d| d < GIVEN_UP_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.pending), since, first))
+    }
+}
+
+static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
+
+/// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
+/// given up to say now, or `None` if no line is due.
+///
+/// The lock is taken on every report, with no atomics in front of it. A
+/// fast path that skipped the lock when "nothing moved and nothing is held"
+/// cannot be made correct with two relaxed counters: a report can read
+/// `held = false` before another thread's report sets `held = true` and
+/// advances `seen`, then read that new `seen`, and skip the lock while bytes
+/// are held for a line. If the total never rose again those bytes would
+/// never be said. One counter would have to carry both facts, i.e. be the
+/// same lock under another name.
+///
+/// What the unlock costs is nothing worth the care: [`line`] runs off the
+/// meter's frame, so this is a few times a second on the presenter's own
+/// thread, and `note` returns before doing any work when there is nothing to
+/// say.
+///
+/// The window figure has to be a difference taken here. `mips` counts the
+/// total since the start in every build ([`crate::mips::given_up_bytes`]),
+/// but the per-window counters for the same quantity beside it
+/// (`DISCARDED_BYTES`, `RESET_BYTES`) are compiled out of a release build
+/// (`crate::mips::add`), and the one line that prints them is DEBUG.
+fn given_up_since(
+    now: std::time::Instant,
+) -> Option<(u64, Option<std::time::Duration>, bool)> {
+    let total = crate::mips::given_up_bytes();
+    let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    // `note` keeps `seen` monotonic itself, so a sample taken before another
+    // caller's is harmless: it adds nothing and says nothing.
+    g.note(now, total)
+}
+
+/// The line of `bytes` of loaded textures' pages given up `since` the last
+/// line (`None`: since the process started).
+///
+/// It does not say whether anything was also refused for the budget: that
+/// has a line of its own (#631), and guessing here could contradict it.
+/// What it does say is where the bytes went, because that is the part a
+/// reader of the log would otherwise have to infer from silence.
+///
+/// The first line counts from process start, not from the layer's start:
+/// [`crate::mips::given_up_bytes`] is a plain atomic that begins at zero, and
+/// nothing seeds it, so the only interval the first figure can honestly be is
+/// the whole process's.
+fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the process started".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: {:.1} MB of loaded textures' pages given up to the system {since}; those bytes are still \
+         committed and their textures are on the card, so a texture read again from there is fetched from storage \
+         rather than found in the PC's memory",
+        mb(bytes)
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1511,6 +1775,20 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("{}", refusals_line(r, since, used, budget, words));
         if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
             tracing::warn!("{}", starved_line(r, since, budget));
+        }
+    }
+    // Content the pool gave back to the system while refusing nothing: the
+    // case the refusal line above (#631) cannot cover, and the common one once
+    // the pool rests at its budget rather than above it. Above the DEBUG return
+    // below, so it can be said in every build - at INFO once a session, since
+    // `crate::streamed::placed` gives pages up routinely and a repeating INFO
+    // line would both bury the log and stop meaning anything; every later
+    // line is DEBUG.
+    if let Some((bytes, since, first)) = given_up_since(std::time::Instant::now()) {
+        if first {
+            tracing::info!("{}", given_up_line(bytes, since));
+        } else {
+            tracing::debug!("{}", given_up_line(bytes, since));
         }
     }
     // The registry walk and allocator lock below are only for the debug
@@ -1568,34 +1846,140 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::{Duration, Instant};
 
+    fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
+        Some(crate::cardmem::Figures { system, budget, used: 0 })
+    }
+
     #[test]
-    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+    fn uma_gate_uses_uncapped_local_budget_and_share_uses_process_cap() {
+        let uma = |system, budget| {
+            auto_stream_budget_for_adapter(sample(system, budget), 128 << 20, Some(true))
+        };
+        assert_eq!(uma(6 << 30, 6 << 30), AUTO_FLOOR);
+        assert_eq!(uma(9 << 30, 9 << 30), 3 << 30);
+        assert_eq!(uma(10 << 30, 6 << 30), 0);
+        assert_eq!(uma(12 << 30, 6 << 30), 0);
+        assert_eq!(uma(12 << 30, 1), 0);
+        // Exhaustion overrides the gate. The live zero sample has both fields zero.
+        assert_eq!(uma(12 << 30, 0), AUTO_FLOOR);
+        assert_eq!(uma(0, 0), AUTO_FLOOR);
+    }
+
+    #[test]
+    fn uma_budget_floors_shares_that_round_to_zero() {
+        for budget in [0, 1, 196_607, 196_608] {
+            let figures = sample(8 << 30, budget);
+            let asked = auto_stream_budget_for_adapter(figures, 128 << 20, Some(true));
+            assert_eq!(asked, AUTO_FLOOR, "budget = {budget}");
+            assert_eq!(lower_pool_budget(4 << 30, asked), Some(AUTO_FLOOR));
+        }
+    }
+
+    #[test]
+    fn uma_ignores_the_dedicated_reservation_with_and_without_a_cap() {
         const MIB: u64 = 1 << 20;
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with physical unknown, nothing is
-        // asked for; when process budget is unavailable (0) on a <10 GiB card,
-        // fall back to a third of physical memory.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        let uma = |process| {
+            auto_stream_budget_for_adapter(sample(9_240 * MIB, process), 4_002 * MIB, Some(true))
+        };
+        assert_eq!(uma(9_240 * MIB), 3_080 * MIB);
+        // 8,924 MiB / 3, rounded down to 64 KiB, is 2,974.625 MiB.
+        assert_eq!(uma(8_924 * MIB), 2_974 * MIB + 640 * 1024);
+    }
+
+    #[test]
+    fn missing_figures_or_unknown_architecture_keeps_the_title_pool() {
+        for uma in [Some(false), Some(true)] {
+            assert_eq!(auto_stream_budget_for_adapter(None, 8 << 30, uma), 0);
+        }
+        let figures = sample(8 << 30, 4 << 30);
+        assert_eq!(auto_stream_budget_for_adapter(figures, 8 << 30, None), 0);
+        assert_eq!(auto_stream_budget_for_adapter(figures, 8 << 30, Some(false)), AUTO_FLOOR);
+    }
+
+    #[test]
+    fn discrete_budget_keeps_the_dedicated_gate_and_zero_share_policy() {
+        let discrete = |dedicated, budget| {
+            auto_stream_budget_for_adapter(sample(9 << 30, budget), dedicated, Some(false))
+        };
+        for budget in [1, 196_607] {
+            assert_eq!(discrete(8 << 30, budget), 0, "budget = {budget}");
+        }
+        // No process budget reported: a third of dedicated memory.
+        assert_eq!(discrete(8 << 30, 0), 43_690 << 16);
+        assert_eq!(discrete(8 << 30, 196_608), AUTO_FLOOR);
+        assert_eq!(discrete(0, 8 << 30), 0);
+        assert_eq!(discrete(10 << 30, 8 << 30), 0);
+        assert_eq!(discrete(16 << 30, 4 << 30), 0);
+        assert_eq!(discrete(8 << 30, 9 << 30), 43_690 << 16);
+        assert_eq!(discrete(9 << 30, 8 << 30), 43_690 << 16);
+        assert_eq!(discrete(6 << 30, 5226 << 20), AUTO_FLOOR);
+        assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn explicit_budget_can_be_below_the_floor_but_never_raises_the_pool() {
+        let explicit = 1500 << 20;
+        assert_eq!(lower_pool_budget(4 << 30, explicit), Some(explicit));
+        assert_eq!(lower_pool_budget(0, explicit), None);
+        assert_eq!(lower_pool_budget(explicit, AUTO_FLOOR), None);
+        assert_eq!(lower_pool_budget(AUTO_FLOOR, AUTO_FLOOR), None);
+        assert_eq!(lower_pool_budget(4 << 30, 0), None);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
+    }
+
+    #[test]
+    fn deferred_rect_read_loses_its_slot_on_partial_free_or_trim() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+        use crate::pieces::{Reader, readable_piece};
+
+        // Only existing slots may be handed out. A full budget rules out
+        // allocating another page even if the free-run index is broken.
+        static FULL: AtomicU64 = AtomicU64::new(PAGE as u64);
+        static COUNTERS: OnceLock<Title> = OnceLock::new();
+        extern "system" fn unlock(_: usize) {}
+        let t = Locked(COUNTERS.get_or_init(|| Title {
+            lock: 0,
+            lock_fn: 0,
+            unlock_fn: unlock as *const () as usize,
+            used: FULL.as_ptr() as usize,
+            budget: FULL.as_ptr() as usize,
+            starved: 0,
+            peak: 0,
+            categories: 0,
+        }));
+        let bytes = vec![0x11u8; 2 * PAGE];
+        let base = bytes.as_ptr() as usize;
+        let aligned = base.next_multiple_of(PAGE);
+        let range = PieceRange::new();
+        for trim_block in [false, true] {
+            let mut st = State::new(aligned, 1);
+            assert_eq!(st.buddy.take(0), Some(0));
+            st.counted = PAGE as u64;
+            let at = aligned + if trim_block { 15 * SLOT } else { SLOT };
+            range.place(&bytes[at - base..at - base + 48]);
+            let (from, piece) = readable_piece(ADDRESS, 48, Reader::Rects);
+            let piece = piece.expect("the slot has a piece");
+            assert_eq!(from as usize, at);
+            assert_eq!(piece.with_source(at, 48, || Some(())), Some(()));
+
+            if trim_block {
+                st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
+                trim(&mut st, &t, aligned, PAGE as u64, 15);
+            } else {
+                st.set_small(0, Small { gpu: false, used: 0b11 });
+                st.unslot(&t, at, 1, "test");
+            }
+            assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
+            assert_eq!(st.slots(&t, 1, false), Some(at));
+            assert_eq!(piece.with_source(at, 48, || Some(())), None);
+            assert_eq!(st.counted, PAGE as u64);
+        }
     }
 
     #[test]
@@ -1832,6 +2216,16 @@ mod tests {
 
     const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
+    /// Bound on the waiter's exit handshake in [`ParkedWaiter::join`], the
+    /// mirror of the readiness handshake above. Waiters that must prove a
+    /// wake park for 10 seconds, far longer than this bound, so an exit
+    /// received within it can only have been ended by the predicate change
+    /// (a generation move), never by the backoff expiring; waiters that must
+    /// prove *no* wake park for 30-250 ms, far shorter, and exit by Timeout
+    /// inside the bound. A lost notification is thus a handshake timeout
+    /// panic here, not a silent pass at the waiter's own deadline.
+    const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
     impl RefusalKind {
         fn waiters(self) -> &'static AtomicUsize {
             match self {
@@ -1852,12 +2246,28 @@ mod tests {
 
     struct ParkedWaiter {
         kind: RefusalKind,
-        handle: Option<std::thread::JoinHandle<Duration>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        ended_rx: Option<std::sync::mpsc::Receiver<WaitEnd>>,
     }
 
     impl ParkedWaiter {
-        fn join(mut self) -> Duration {
-            self.handle.take().expect("waiter already joined").join().expect("waiter thread should join")
+        /// How this waiter's wait ended, received from the waiter thread
+        /// itself within [`WAIT_EXIT_TIMEOUT`]. For a waiter parked longer
+        /// than that bound, receiving [`WaitEnd::Freed`] proves a matching
+        /// `free_map` notification woke it promptly: its own deadline is
+        /// further away than the bound, and only the predicate change can
+        /// end the wait sooner (see [`WaitEnd`] for why the outcome alone,
+        /// without the bound, would not prove that). For a short-backoff
+        /// waiter, receiving [`WaitEnd::Timeout`] proves nothing freed it.
+        fn join(mut self) -> WaitEnd {
+            let ended_rx = self.ended_rx.take().expect("waiter already joined");
+            let ended = ended_rx
+                .recv_timeout(WAIT_EXIT_TIMEOUT)
+                .expect("parked waiter did not exit within WAIT_EXIT_TIMEOUT (lost wake, or waiter thread died)");
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            ended
         }
     }
 
@@ -1877,18 +2287,18 @@ mod tests {
     fn spawn_parked_waiter(kind: RefusalKind, backoff: Duration) -> ParkedWaiter {
         let waiters_before = kind.waiters().load(Ordering::SeqCst);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             reset_refusal_spin();
             for _ in 0..REFUSAL_SPIN_THRESHOLD {
-                backoff_refusal_with(kind, backoff);
+                let _ = backoff_refusal_with(kind, backoff);
             }
-            let wait_start = Instant::now();
-            backoff_refusal_with_hook(kind, backoff, move || {
+            let ended = backoff_refusal_with_hook(kind, backoff, move || {
                 let _ = ready_tx.send(());
             });
-            wait_start.elapsed()
+            let _ = ended_tx.send(ended);
         });
-        let waiter = ParkedWaiter { kind, handle: Some(handle) };
+        let waiter = ParkedWaiter { kind, handle: Some(handle), ended_rx: Some(ended_rx) };
         ready_rx
             .recv_timeout(WAIT_READY_TIMEOUT)
             .expect("waiter should reach condvar wait boundary before timeout");
@@ -1941,39 +2351,46 @@ mod tests {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
     }
 
+
     #[test]
-    fn refusal_backoff_skips_short_bursts_and_times_out() {
+    fn refusal_backoff_skips_short_bursts_and_parks_only_past_the_threshold() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_refusal_spin();
 
-        let t0 = Instant::now();
+        // A burst under the threshold never parks: the hook that runs at the
+        // wait boundary would say so.
+        let parked = Cell::new(false);
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+            backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(200), || parked.set(true));
         }
-        assert!(t0.elapsed() < Duration::from_millis(50), "short bursts must not sleep");
+        assert!(!parked.get(), "short bursts must not park");
 
         // A successful allocation restores the fast burst budget.
         reset_refusal_spin();
-        let t1 = Instant::now();
+        let parked = Cell::new(false);
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+            backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(200), || parked.set(true));
         }
-        assert!(t1.elapsed() < Duration::from_millis(50), "reset_refusal_spin must restore burst budget");
+        assert!(!parked.get(), "reset_refusal_spin must restore the burst budget");
 
         // A matching free epoch bump restores the fast burst budget.
         notify_freed(true, FreedSlots::default());
-        let t2 = Instant::now();
+        let parked = Cell::new(false);
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+            backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(200), || parked.set(true));
         }
-        assert!(t2.elapsed() < Duration::from_millis(50), "notify_freed(true, _) must restore budget burst");
+        assert!(!parked.get(), "notify_freed(true, _) must restore the burst budget");
 
-        // Next refusal exceeds the threshold and must sleep for the full backoff timeout.
-        let wait_start = Instant::now();
-        backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(60));
-        let waited = wait_start.elapsed();
-        assert!(waited >= Duration::from_millis(35), "timeout path must park until backoff expires (waited {waited:?})");
+        // Past the threshold it parks: the waiter thread reaches the wait
+        // boundary (that is what spawn_parked_waiter proves, with a bounded
+        // setup timeout) and then leaves it.
+        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(30));
+        let ended = waiter.join();
         assert_all_waiters_zero();
+        // The park is asserted, and so is how it ended: nothing is freed here,
+        // so the wait must end by its own backoff expiring. A wake would mean
+        // the budget signal moved when nothing freed the budget.
+        assert_eq!(ended, WaitEnd::Timeout, "an unwoken park must end by its backoff expiring");
     }
 
     #[test]
@@ -1981,13 +2398,24 @@ mod tests {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_all_waiters_zero();
 
-        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(5));
+        // Reaching the boundary is deterministic: spawn_parked_waiter waits
+        // for the hook that fires on the way into the wait, and checks the
+        // waiter count under the wait lock.
+        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
         notify_freed(true, FreedSlots::default());
 
-        let waited = waiter.join();
-        assert!(waited < Duration::from_secs(1), "notify_freed should wake parked waiter promptly (waited {waited:?})");
+        // The wake is what is asserted, and not just that the thread left: its
+        // own backoff is ten seconds, beyond the join's five-second exit
+        // bound, so a lost notify cannot pass by expiring. Receiving Freed
+        // inside the bound means the generation change ended the wait.
+        assert_eq!(
+            waiter.join(),
+            WaitEnd::Freed,
+            "notify_freed(true, _) must wake the parked budget waiter via the generation change"
+        );
         assert_all_waiters_zero();
     }
+
 
     #[test]
     fn slot_only_free_keeps_budget_backoff_throttled_until_last_slot_empties_page() {
@@ -2022,7 +2450,8 @@ mod tests {
         let cpu_epoch_before = CPU_SLOT_FREE.epoch(0);
         let gpu_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
+        let budget_waiters = RefusalKind::Budget.waiters().load(Ordering::SeqCst);
+        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
         let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(250));
 
         // SAFETY: `map_a` holds a live 4 KiB allocation from `alloc_map` above.
@@ -2033,16 +2462,27 @@ mod tests {
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu_epoch_before, "CPU slot-only free must not advance GPU_SLOT_FREE");
         assert_eq!(CPU_SLOT_FREE.epoch(0), cpu_epoch_before + 1, "CPU slot-only free must advance CPU_SLOT_FREE");
 
-        let cpu_waited = cpu_slot_waiter.join();
-        assert!(
-            cpu_waited < Duration::from_secs(1),
-            "CPU slot-only free must wake CPU slot waiter promptly (waited {cpu_waited:?})"
+        // The CPU-slot waiter must have been woken by that free: it is the
+        // matching kind for the signal the free advanced.
+        assert_eq!(
+            cpu_slot_waiter.join(),
+            WaitEnd::Freed,
+            "a CPU slot-only free must wake a parked CpuSlots(1) waiter"
         );
 
-        let budget_waited = budget_waiter.join();
-        assert!(
-            budget_waited >= Duration::from_millis(120),
-            "slot-only free must not wake parked budget waiter early (waited {budget_waited:?})"
+        // The budget waiter is still parked: its epoch did not move and its waiter
+        // count says it is in the wait, not out of it. Its own timeout ends it.
+        assert_eq!(
+            RefusalKind::Budget.waiters().load(Ordering::SeqCst),
+            budget_waiters + 1,
+            "a slot-only free must leave the parked budget waiter waiting"
+        );
+        // It was never woken, so it ends by its own backoff expiring: the same
+        // conclusion, from a second independent observation.
+        assert_eq!(
+            budget_waiter.join(),
+            WaitEnd::Timeout,
+            "a slot-only free must not wake the parked budget waiter"
         );
 
         // Repeated slot churn on another thread inside the still-charged page must leave
@@ -2059,28 +2499,26 @@ mod tests {
         churner.join().expect("churn thread should join");
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
-        let streak_wait_start = Instant::now();
-        backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(80));
-        let streak_waited = streak_wait_start.elapsed();
-        assert!(
-            streak_waited >= Duration::from_millis(45),
-            "slot-only churn on another thread must not reset budget refusal streak (waited {streak_waited:?})"
-        );
+        // Still throttled means it parks again: the hook that runs on the way into
+        // the wait says so, without a clock.
+        let parked = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(80), || parked.set(true));
+        assert!(parked.get(), "slot-only churn on another thread must not reset the budget refusal streak");
 
         // Companion case: freeing the last live slot (`map_b`) empties the 64 KiB page,
         // lowers `g_mem_stream_pool_used`, advances `BUDGET_FREE`, and wakes a parked
         // budget waiter immediately.
-        let empty_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(5));
+        let empty_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
 
         // SAFETY: `map_b` holds the last live slot in the 64 KiB small page.
         unsafe { free_map(map_b.as_mut_ptr()) };
 
         assert_eq!(TEST_USED.load(Relaxed), 0, "emptying the small page must return charged bytes");
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1, "returning charged bytes must advance BUDGET_FREE");
-        let empty_waited = empty_waiter.join();
-        assert!(
-            empty_waited < Duration::from_secs(1),
-            "emptying the small page must wake parked budget waiter promptly (waited {empty_waited:?})"
+        assert_eq!(
+            empty_waiter.join(),
+            WaitEnd::Freed,
+            "freeing the last slot must wake a parked budget waiter via the generation change"
         );
 
         // With 128 KiB free again, the previously budget-refused 128 KiB map now succeeds.
@@ -2122,7 +2560,9 @@ mod tests {
         // estimate rounds to 64 KiB, passing the precheck. The 8 KiB virtual chunk cannot
         // fit in the 1 free CPU slot and takes a temporary CPU page (consuming the 64 KiB
         // headroom); the 4 KiB physical chunk then hits the budget cap (no free GPU slots)
-        // and rolls back the temporary CPU page.
+        // and rolls back the temporary CPU page. The loop runs exactly one burst: each
+        // failed hand-out rolls back and rebases this thread's streak, so it sits at the
+        // threshold when the churn below starts.
         let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
         reset_refusal_spin();
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
@@ -2136,7 +2576,8 @@ mod tests {
         let cpu2_epoch_before = CPU_SLOT_FREE.epoch(1);
         let gpu1_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
+        let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
+        let gpu1_waiters = RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst);
         let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_millis(250));
 
         // Churning the single remaining slot on the pinned CPU page must wake 1-slot CPU
@@ -2162,38 +2603,43 @@ mod tests {
         );
         assert!(CPU_SLOT_FREE.epoch(0) > cpu1_epoch_before, "CPU 1-slot churn must advance 1-slot CPU epoch");
 
-        let cpu1_waited = cpu1_waiter.join();
-        assert!(
-            cpu1_waited < Duration::from_secs(1),
-            "CPU 1-slot churn must wake 1-slot CPU waiter promptly (waited {cpu1_waited:?})"
-        );
-        let gpu1_waited = gpu1_waiter.join();
-        assert!(
-            gpu1_waited >= Duration::from_millis(120),
-            "CPU 1-slot churn must not wake parked GpuSlots(1) waiter early (waited {gpu1_waited:?})"
+        assert_eq!(
+            cpu1_waiter.join(),
+            WaitEnd::Freed,
+            "CPU 1-slot churn must wake a parked CpuSlots(1) waiter"
         );
 
-        // The refusing thread's `GpuSlots(1)` streak must remain throttled across CPU churn.
-        let streak_start = Instant::now();
-        backoff_refusal_with(RefusalKind::GpuSlots(1), Duration::from_millis(80));
-        let streak_waited = streak_start.elapsed();
-        assert!(
-            streak_waited >= Duration::from_millis(45),
-            "unrelated CPU slot churn must not reset GpuSlots(1) refusal streak (waited {streak_waited:?})"
+        // The GPU waiter is still parked: its epoch did not move and its waiter
+        // count says it is in the wait, not out of it. Its own timeout ends it.
+        assert_eq!(
+            RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst),
+            gpu1_waiters + 1,
+            "CPU 1-slot churn must leave the parked GpuSlots(1) waiter waiting"
         );
+        assert_eq!(
+            gpu1_waiter.join(),
+            WaitEnd::Timeout,
+            "CPU 1-slot churn must not wake the parked GpuSlots(1) waiter"
+        );
+
+        // Still throttled means it parks again: the hook that runs on the way into
+        // the wait says so, without a clock.
+        let parked = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::GpuSlots(1), Duration::from_millis(80), || parked.set(true));
+        assert!(parked.get(), "unrelated CPU slot churn must not reset the GpuSlots(1) refusal streak");
 
         // Relevant slot free: releasing 1 GPU slot keeps `used` unchanged yet wakes
         // `GpuSlots(1)` promptly and lets the mixed map succeed.
-        let gpu_slot_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(5));
+        let gpu_slot_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(10));
         // SAFETY: `gpu_pinned_b` holds a live 4 KiB GPU slot.
         unsafe { free_map(gpu_pinned_b.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu1_epoch_before + 1);
-        let gpu_slot_waited = gpu_slot_wake.join();
-        assert!(
-            gpu_slot_waited < Duration::from_secs(1),
-            "relevant GPU slot free must wake GpuSlots(1) waiter promptly (waited {gpu_slot_waited:?})"
+        assert_eq!(
+            gpu_slot_wake.join(),
+            WaitEnd::Freed,
+            "freeing a GPU slot must wake a parked GpuSlots(1) waiter"
         );
         // SAFETY: valid mixed map; now succeeds using the 64 KiB headroom + freed GPU slot.
         assert!(unsafe { alloc_map(mixed.as_mut_ptr()) });
@@ -2212,16 +2658,16 @@ mod tests {
 
         let budget_epoch_before_empty = BUDGET_FREE.epoch(0);
         let gpu_epoch_before_empty = GPU_SLOT_FREE.epoch(0);
-        let budget_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(5));
+        let budget_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(10));
         // SAFETY: `cpu_pinned` holds all live slots of the CPU small page.
         unsafe { free_map(cpu_pinned.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before_empty + 1);
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu_epoch_before_empty + 1);
-        let budget_wake_waited = budget_wake.join();
-        assert!(
-            budget_wake_waited < Duration::from_secs(1),
-            "freeing budget headroom must wake GpuSlots(1) waiter promptly (waited {budget_wake_waited:?})"
+        assert_eq!(
+            budget_wake.join(),
+            WaitEnd::Freed,
+            "freeing budget headroom must wake a parked GpuSlots(1) waiter"
         );
         // SAFETY: valid mixed map; now succeeds with 128 KiB budget headroom.
         assert!(unsafe { alloc_map(mixed.as_mut_ptr()) });
@@ -2230,6 +2676,238 @@ mod tests {
         // SAFETY: clean up all live maps.
         unsafe {
             free_map(mixed.as_mut_ptr());
+            free_map(gpu_pinned_b.as_mut_ptr());
+            free_map(gpu_pinned_a.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    /// A tight streaming loop can refuse the same mixed map forever: every
+    /// attempt hands out the headroom page, fails the GPU chunk, and rolls
+    /// the page back. The rollback's wake is the loop's own undo, so it must
+    /// not restore the loop's burst budget, or the loop never parks and burns
+    /// a core; a free that is external progress must still restore it.
+    #[test]
+    fn tight_mixed_handout_loop_parks_despite_its_own_rollback_wakes() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        // 3 pages (192 KiB) budget: 1 CPU page (15/16 slots pinned) + 1 GPU
+        // page (16/16 slots pinned) leaves 64 KiB of headroom and 1 free CPU
+        // slot. As in the mixed-map tests above.
+        let _arena = TestArena::open(6, (3 * PAGE) as u64);
+
+        let mut cpu_pinned = single_virtual_map((15 * SLOT) as u64);
+        let mut gpu_pinned_a = single_physical_map((15 * SLOT) as u64);
+        let mut gpu_pinned_b = single_physical_map(SLOT as u64);
+        // SAFETY: valid single-chunk maps for the duration of each call.
+        assert!(unsafe { alloc_map(cpu_pinned.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_a.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_b.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Mixed map: 8 KiB virtual (2 CPU slots) + 4 KiB physical (1 GPU
+        // slot). The CPU chunk takes the headroom page, the GPU chunk fails,
+        // and the rollback returns the page — its wake advances every
+        // generation this loop refuses against.
+        let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
+        reset_refusal_spin();
+        // Twice the burst plus a margin. Past the threshold every attempt
+        // parks for [`REFUSAL_BACKOFF`]; nothing frees here, so each park
+        // ends by its own timeout and the count stays deterministic.
+        for _ in 0..(2 * REFUSAL_SPIN_THRESHOLD + 16) {
+            // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+            assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        }
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "failed mixed hand-outs must roll back");
+
+        // The loop's own rollbacks never restored its burst budget, so the
+        // next refusal is past the threshold and enters the wait. Without the
+        // rebase in the rollback path, every attempt resets the streak to one
+        // and this never parks.
+        let parked = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::GpuSlots(1), REFUSAL_BACKOFF, || parked.set(true));
+        assert!(parked.get(), "a tight refusal loop must park past the threshold despite its own rollback wakes");
+
+        // External progress still restores the burst budget: a free that is
+        // not the loop's own undo advances the generation without a rebase,
+        // and the next refusal starts a fresh burst instead of parking.
+        notify_freed(true, FreedSlots::default());
+        let parked_after_free = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::GpuSlots(1), REFUSAL_BACKOFF, || parked_after_free.set(true));
+        assert!(!parked_after_free.get(), "a free that is not the caller's own undo must restore the burst budget");
+
+        // SAFETY: clean up all live maps.
+        unsafe {
+            free_map(cpu_pinned.as_mut_ptr());
+            free_map(gpu_pinned_b.as_mut_ptr());
+            free_map(gpu_pinned_a.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    /// This thread's refusal streak for `kind` — the typed counter the burst
+    /// budget and the park decision are built from.
+    fn refusal_streak(kind: RefusalKind) -> u32 {
+        REFUSAL_SPIN.with(|cell| cell.borrow()[kind.spin_index()].streak)
+    }
+
+    /// A free that is not the refusing thread's own undo must still reset its
+    /// streak, even when the failed hand-out's rollback wake lands on top of
+    /// it: the rebase at the rollback site may only carry the streak across
+    /// the wake's own advance, not a generation an external free moved
+    /// earlier. Otherwise the free's bump is absorbed into the rebase, the
+    /// streak keeps growing, and the thread parks on the next refusal without
+    /// the budget reset the free owed it (the streak exists to park only
+    /// "without a matching [`free_map`] signal before parking").
+    #[test]
+    fn external_free_between_failed_handouts_resets_the_refusal_streak() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        // 3 pages (192 KiB) budget: 1 CPU page (15/16 slots pinned) + 1 GPU
+        // page (16/16 slots pinned) leaves 64 KiB of headroom and 1 free CPU
+        // slot. As in the tight-loop test above.
+        let _arena = TestArena::open(6, (3 * PAGE) as u64);
+
+        let mut cpu_pinned = single_virtual_map((15 * SLOT) as u64);
+        let mut gpu_pinned_a = single_physical_map((15 * SLOT) as u64);
+        let mut gpu_pinned_b = single_physical_map(SLOT as u64);
+        // SAFETY: valid single-chunk maps for the duration of each call.
+        assert!(unsafe { alloc_map(cpu_pinned.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_a.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_b.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Mixed map: 8 KiB virtual (2 CPU slots) + 4 KiB physical (1 GPU
+        // slot). The CPU chunk takes the headroom page, the GPU chunk fails,
+        // and the rollback returns the page; its wake advances the
+        // GpuSlots(1) generation on every attempt.
+        let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
+        reset_refusal_spin();
+
+        // One uninterrupted burst: the loop's own rollback wakes carry the
+        // streak to the threshold without restoring its budget (the control
+        // the tight-loop test above keeps).
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+            assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        }
+        assert_eq!(
+            refusal_streak(RefusalKind::GpuSlots(1)),
+            REFUSAL_SPIN_THRESHOLD,
+            "an uninterrupted refusal loop must grow its streak to the threshold"
+        );
+
+        // External progress between attempts: a free that is not the loop's
+        // own undo advances the generation the next rollback will wake on.
+        notify_freed(true, FreedSlots::default());
+
+        // The next failed hand-out's rollback wake lands on top of that free.
+        // The rebase may only cross the wake's own advance, so the free's
+        // bump stays visible to the backoff and the streak restarts. If the
+        // rebase copied the latest generation unconditionally it would absorb
+        // both bumps and the streak would survive at 17, parking the next
+        // refusal without the reset the free owed.
+        // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        assert_eq!(
+            refusal_streak(RefusalKind::GpuSlots(1)),
+            1,
+            "a free that is not the caller's own undo must reset the streak even when the rollback wake follows it"
+        );
+
+        // The restored budget is real, not a one-off: the next attempt grows
+        // the burst again, and its own rollback wake carries it.
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        assert_eq!(
+            refusal_streak(RefusalKind::GpuSlots(1)),
+            2,
+            "the restored burst must grow again and its own rollback wakes must carry it"
+        );
+
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "failed mixed hand-outs must roll back");
+
+        // SAFETY: clean up all live maps.
+        unsafe {
+            free_map(cpu_pinned.as_mut_ptr());
+            free_map(gpu_pinned_b.as_mut_ptr());
+            free_map(gpu_pinned_a.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    /// A refused map's rollback is a release like [`free_map`]: when it
+    /// empties the temporary small page it took for an early chunk, the
+    /// charged bytes come back and parked waiters must be woken, not left
+    /// to sleep out their backoff despite room existing again.
+    #[test]
+    fn partial_handout_rollback_wakes_waiters_it_makes_room_for() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        // 3 pages (192 KiB) budget: 1 CPU page (15/16 slots pinned) + 1 GPU
+        // page (16/16 slots pinned) leaves 64 KiB of headroom and 1 free
+        // CPU slot. As in the mixed-map test above.
+        let _arena = TestArena::open(6, (3 * PAGE) as u64);
+
+        let mut cpu_pinned = single_virtual_map((15 * SLOT) as u64);
+        let mut gpu_pinned_a = single_physical_map((15 * SLOT) as u64);
+        let mut gpu_pinned_b = single_physical_map(SLOT as u64);
+        // SAFETY: valid single-chunk maps for the duration of each call.
+        assert!(unsafe { alloc_map(cpu_pinned.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_a.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_b.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Mixed map: 8 KiB virtual (2 CPU slots) + 4 KiB physical (1 GPU
+        // slot). The 2-slot CPU chunk cannot fit in the 1 free CPU slot, so
+        // it takes a temporary CPU page (the 64 KiB headroom); the GPU
+        // chunk then hits the budget cap and the hand-out rolls back,
+        // emptying that temporary page again.
+        let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
+
+        let budget_epoch_before = BUDGET_FREE.epoch(0);
+        let cpu2_epoch_before = CPU_SLOT_FREE.epoch(1);
+        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
+        let cpu2_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(2), Duration::from_secs(10));
+
+        reset_refusal_spin();
+        // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+
+        // The rollback returned the temporary page whole: charged bytes
+        // came back, BUDGET_FREE and the 2-slot CPU run each advanced by
+        // one generation, and both parked waiters were woken by it (their
+        // own 10-second backoffs are beyond the exit bound, so a lost wake
+        // would fail the joins, not pass after expiring).
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "rollback must return the temporary page");
+        assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1, "rollback returning charged bytes must advance BUDGET_FREE");
+        assert_eq!(CPU_SLOT_FREE.epoch(1), cpu2_epoch_before + 1, "rollback returning budget headroom must advance the 2-slot CPU epoch");
+        assert_eq!(
+            budget_waiter.join(),
+            WaitEnd::Freed,
+            "a partial-handout rollback that returns charged bytes must wake a parked budget waiter"
+        );
+        assert_eq!(
+            cpu2_waiter.join(),
+            WaitEnd::Freed,
+            "a partial-handout rollback that returns charged bytes must wake a parked CpuSlots(2) waiter"
+        );
+
+        // SAFETY: clean up all live maps.
+        unsafe {
+            free_map(cpu_pinned.as_mut_ptr());
             free_map(gpu_pinned_b.as_mut_ptr());
             free_map(gpu_pinned_a.as_mut_ptr());
         }

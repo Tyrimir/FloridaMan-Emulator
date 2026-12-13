@@ -145,7 +145,24 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+///
+/// The pass over the buffer views shaders pick by index (`crate::draw`'s
+/// `heap_buffers`) asks once a frame for the changes since its last pass,
+/// and looks at every buffer slot of the heap when the log no longer has
+/// them all: 83,000-95,000 slots, about 0.1 s. A streaming burst (aiming,
+/// #3919: about 2,700 placed textures a frame, each told here, beside the
+/// resources made and let go and the buffers registered) can tell more
+/// than the 4,096 the log kept: each placed texture, each buffer registered
+/// and let go (14,000-16,000 made a frame) is one change. 262,144 holds such
+/// a frame four times over, even counting all its 34,000-42,000 views
+/// besides, and is the size the reporter's own build ran with. At 24 bytes
+/// an entry the log holds 6 MiB once full.
+const LOG: usize = 1 << 18;
+/// The changes [`met_since`] reads at most: past them it answers true, as
+/// it did when the log kept no more. It is asked under the log's lock at
+/// every staged view a recording thread checks, so a stale stamp must not
+/// read the whole log.
+const MET_LOOK: u64 = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -538,8 +555,11 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            for f in &framed {
+                // Per-frame views describe placed memory inline. Their title object is never needed.
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -672,10 +692,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log_change(&mut log, (seq, start, end));
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -788,11 +805,34 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    changes_from(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// Adds `change` (count, start, end) to `log`, which keeps the last [`LOG`].
+fn log_change(log: &mut VecDeque<(u64, u64, u64)>, change: (u64, u64, u64)) {
+    if log.len() == LOG {
+        log.pop_front();
+    }
+    log.push_back(change);
+}
+
+/// [`changes_in`] of `log`. Sequence counts are contiguous from `log.front()`,
+/// so the requested `(after, upto]` window is indexed directly rather than
+/// scanning newer entries that landed after `upto`.
+fn changes_from(log: &VecDeque<(u64, u64, u64)>, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    if upto <= after {
+        return Some(Vec::new());
+    }
+    let first = log.front()?.0;
+    if first > after + 1 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    let start = usize::try_from(after + 1 - first).unwrap_or(log.len()).min(log.len());
+    let end = usize::try_from(upto.saturating_sub(first).saturating_add(1))
+        .unwrap_or(log.len())
+        .min(log.len());
+    debug_assert!(start == end || (log[start].0 == after + 1 && log[end - 1].0 <= upto));
+    Some(log.range(start..end).rev().map(|c| (c.1, c.2)).collect())
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -806,10 +846,16 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+/// log no longer has them all, or if more than [`MET_LOOK`] were told.
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    met_in(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), stamp, range)
+}
+
+/// [`met_since`] of `log`.
+fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+        || log.front().is_some_and(|c| c.0 > stamp + 1)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -877,6 +923,19 @@ pub(crate) struct Kept {
     is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
@@ -2727,6 +2786,57 @@ mod tests {
         assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
     }
 
+    /// A frame of a streaming burst tells more changes than the old log's
+    /// 4,096: the heap pass still hears of every one (`changes_in`), where
+    /// it looked at every slot of the heap before (#3919). `met_since`
+    /// reads no more of the log than it could then.
+    #[test]
+    fn change_log_keeps_a_burst_and_met_since_reads_as_before() {
+        let mut log = VecDeque::new();
+        let burst = 4 * 4096u64;
+        for seq in 1..=burst {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16));
+        }
+        let all = changes_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!(all[0], (burst << 8, (burst << 8) + 16));
+        assert_eq!(changes_from(&log, 7, 8), Some(vec![(8 << 8, (8 << 8) + 16)]));
+        // Within the last `MET_LOOK` changes: what met the range alone.
+        let recent = burst - 100;
+        assert!(met_in(&log, recent, ((burst - 50) << 8, ((burst - 50) << 8) + 1)));
+        assert!(!met_in(&log, recent, (recent << 8, (recent << 8) + 16)));
+        // Further back: true, as the 4,096 the log kept said, whatever met.
+        let stale = burst - MET_LOOK - 1;
+        assert!(met_in(&log, stale, (1, 2)));
+        assert!(!met_in(&log, burst - MET_LOOK, (1, 2)));
+        // Once full, the oldest go and an ask from before them is told so.
+        let full = LOG as u64 + 10;
+        for seq in burst + 1..=full {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16));
+        }
+        assert_eq!(log.len(), LOG);
+        assert_eq!(changes_from(&log, 9, full), None);
+        assert_eq!(changes_from(&log, 10, full).map(|v| v.len()), Some(LOG));
+        // Small range near the front followed by a large newer suffix on a
+        // wrapped ring buffer, plus a range straddling the wrap boundary.
+        assert_eq!(changes_from(&log, 10, 11), Some(vec![(11 << 8, (11 << 8) + 16)]));
+        assert_eq!(
+            changes_from(&log, 12, 14),
+            Some(vec![(14 << 8, (14 << 8) + 16), (13 << 8, (13 << 8) + 16)])
+        );
+        let wrap = LOG as u64;
+        assert_eq!(
+            changes_from(&log, wrap - 1, wrap + 1),
+            Some(vec![
+                ((wrap + 1) << 8, ((wrap + 1) << 8) + 16),
+                (wrap << 8, (wrap << 8) + 16),
+            ])
+        );
+        assert_eq!(changes_from(&log, full, full + 5), Some(Vec::new()));
+        assert_eq!(changes_from(&log, 14, 12), Some(Vec::new()));
+        assert_eq!(changes_from(&VecDeque::new(), 0, 1), None);
+    }
+
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         let view = View::Constant(0, 256);
         // As `make_kept` fills it.
@@ -2749,6 +2859,63 @@ mod tests {
             texture: None,
             used: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process for the staging heap"]
+    fn retired_slots_clear_the_descriptor_after_the_last_list() {
+        use windows::core::Interface;
+        let device = &crate::host::host().expect("D3D12 host").device;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        };
+        // SAFETY: the heap has one reserved slot followed by our two staging slots.
+        let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
+        let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
+        use_region(&heap_obj, base.ptr, step, 1, 2, None);
+        let heap = heap().unwrap();
+        assert!(region_in(&heap_obj));
+        let buffer = crate::host::host().unwrap().upload_buffer(crate::hostmem::Pool::Bind, 256).unwrap().0;
+        let object = buffer.as_raw() as usize;
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        let mut live = Live::default();
+        live.begin();
+        for slot in 0..2 {
+            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
+        }
+        let mut kept = fake_kept(0, None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.view = View::Shader(0, None);
+        k.staged.index = heap.base;
+        k.staged.resource = Some(buffer.clone());
+        retire(Ended::Kept(kept));
+
+        let mut placed = [0; 14];
+        placed[0] = BUFFER;
+        let set = FrameSet::new();
+        set.add(heap, Framed {
+            view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
+            range: (0, 256), stamp: 0, resolved: None, why: 0, is_texture: false,
+        }, Some(buffer.clone()));
+        drop(set);
+        assert!(heap.free.lock().unwrap().is_empty());
+        let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
+        assert_eq!(shown(), [Some(object); 2]);
+        live.end();
+        assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
+        assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
     }
 
     fn init_page(table: &Table, page_idx: usize) {

@@ -43,11 +43,16 @@
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores and L3 domains are all alike to the process binds nothing;
-//!   a uniform-`EfficiencyClass` multi-CCD host still binds frame threads to
-//!   one L3 domain while leaving background isolation (`bg`) disabled. Under
-//!   Wine/Proton where all cores report a uniform `EfficiencyClass`, `bg`
-//!   likewise remains `None`.
+//!   whose cores are all alike to the process binds nothing. A CPU whose
+//!   fastest cores sit under several third-level caches of one size (a
+//!   symmetric multi-CCD part) counts as all alike: binding the title to one
+//!   CCD gave more long frames while streaming (#1802).
+//! - `ccd`: as `fast`, but on such a CPU the title's threads are bound to the
+//!   first CCD that holds all of the console's processors (the placement of
+//!   #1223, for CPU-bound runs that gain from one shared cache).
+//!   Background isolation (`bg`) takes only cores of a strictly lower
+//!   `EfficiencyClass` (hybrid E-cores), so it stays off on uniform CPUs
+//!   and under Wine/Proton, where every core reports the same class.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -193,10 +198,11 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 
 /// The processors under the largest L3 cache(s), restricted to the fastest core class.
 ///
-/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+/// On symmetric multi-CCD CPUs the equally sized L3 domains are unioned (the
+/// cores are all alike), unless `one_domain` (`LARP_CORES=ccd`): then the
+/// lowest-numbered domain is picked when it can provide all console
+/// processors; otherwise the union is kept.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -213,7 +219,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
+    if one_domain
+        && masks.len() > 1
         && let Some(mask) = masks
             .iter()
             .copied()
@@ -231,19 +238,19 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// `EfficiencyClass` than `fastest` (e.g. Intel hybrid E-cores). Uniform-class
 /// multi-CCD CPUs produce `lower_efficiency_mask == 0`, keeping their
 /// secondary CCD out of default background isolation until verified on hardware.
-fn better_and_slower_from(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+fn better_and_slower_from(cores: &[(u8, u64)], caches: &[(u64, u64)], one_domain: bool) -> Option<(u64, u64)> {
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
     let slower = cores.iter().filter(|core| core.0 < fastest).fold(0, |all, core| all | core.1);
-    let under = largest_cache_mask(caches, fast);
+    let under = largest_cache_mask(caches, fast, one_domain);
     let better = if under & fast != 0 { under & fast } else { fast };
     Some((better, slower))
 }
 
 /// The host's better cores and lower-efficiency cores, as masks of their
 /// processors: `0` is the cores of the fastest class under the largest
-/// third-level cache (or one sufficiently large domain when equal-sized L3
-/// caches span multiple CCDs); `1` is the cores with a strictly lower
+/// third-level cache (or, with `LARP_CORES=ccd`, one sufficiently large domain
+/// when equal-sized L3 caches span multiple CCDs); `1` is the cores with a strictly lower
 /// `EfficiencyClass` (empty on uniform-class CPUs). `None` where the host
 /// does not describe its cores or has several processor groups.
 fn better_and_slower() -> Option<(u64, u64)> {
@@ -258,13 +265,15 @@ fn better_and_slower() -> Option<(u64, u64)> {
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .collect();
-    better_and_slower_from(&cores, &caches)
+    better_and_slower_from(&cores, &caches, mode() == Mode::Ccd)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
+    /// `fast`, with one CCD picked on a symmetric multi-CCD CPU.
+    Ccd,
     Title,
     Free,
 }
@@ -284,7 +293,8 @@ fn mode() -> Mode {
 /// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "title", "free"]) {
+        Some("ccd") => Mode::Ccd,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
@@ -340,7 +350,7 @@ fn select_masks(
 /// threads (`1`), computed once in [`Mode::Fast`].
 fn masks() -> (Option<usize>, Option<usize>) {
     static MASKS: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
-    *MASKS.get_or_init(|| if mode() == Mode::Fast { chosen() } else { (None, None) })
+    *MASKS.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { (None, None) })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -486,6 +496,23 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+fn resume_created_thread(
+    thread: *mut c_void,
+    flags: u32,
+    resume: impl FnOnce(*mut c_void) -> u32,
+    close: impl FnOnce(*mut c_void),
+) -> bool {
+    if flags & CREATE_SUSPENDED != 0 {
+        return true;
+    }
+    if resume(thread) == u32::MAX {
+        close(thread);
+        false
+    } else {
+        true
+    }
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -506,8 +533,16 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    if !resume_created_thread(
+        thread,
+        flags,
+        |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+        |thread| {
+            host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+        },
+    ) {
+        tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+        return std::ptr::null_mut();
     }
     thread
 }
@@ -659,8 +694,17 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, largest_cache_mask, parse_mode,
+        resume_created_thread,
+    };
+    use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
+    /// two 32 MiB caches.
+    const FIRST: u64 = 0xffff;
+    const SECOND: u64 = 0xffff_0000;
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
@@ -671,6 +715,8 @@ mod tests {
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
         assert_eq!(mode(" Title\r"), Mode::Title);
+        assert_eq!(mode("ccd"), Mode::Ccd);
+        assert_eq!(mode(" CCD\r"), Mode::Ccd);
     }
 
     #[test]
@@ -682,12 +728,43 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_l3_domains_choose_one_console_sized_domain() {
-        let first = 0xffff;
-        let second = 0xffff_0000;
+    fn failed_resume_closes_the_new_thread() {
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let mut closed = std::ptr::null_mut();
+        assert!(!resume_created_thread(
+            thread,
+            0,
+            |_| u32::MAX,
+            |handle| closed = handle,
+        ));
+        assert_eq!(closed, thread);
+    }
+
+    #[test]
+    fn caller_suspended_threads_are_not_resumed_or_closed() {
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        assert!(resume_created_thread(
+            thread,
+            CREATE_SUSPENDED,
+            |_| panic!("a caller-suspended thread must stay suspended"),
+            |_| panic!("a caller-suspended thread must stay open"),
+        ));
+    }
+
+    #[test]
+    fn symmetric_l3_domains_are_all_alike_by_default() {
+        // #1802: binding the title to one CCD gave more long frames.
         assert_eq!(
-            largest_cache_mask(&[(32, second), (32, first)], first | second),
-            first
+            largest_cache_mask(&[(32, SECOND), (32, FIRST)], FIRST | SECOND, false),
+            FIRST | SECOND
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain_with_ccd() {
+        assert_eq!(
+            largest_cache_mask(&[(32, SECOND), (32, FIRST)], FIRST | SECOND, true),
+            FIRST
         );
     }
 
@@ -695,10 +772,12 @@ mod tests {
     fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
         let first = 0x0fff;
         let second = 0x0fff_0000;
-        assert_eq!(
-            largest_cache_mask(&[(32, first), (32, second)], first | second),
-            first | second
-        );
+        for one_domain in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(32, first), (32, second)], first | second, one_domain),
+                first | second
+            );
+        }
     }
 
     #[test]
@@ -706,57 +785,51 @@ mod tests {
         let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
         let second_fourteen = fourteen << 16;
         assert_eq!(
-            largest_cache_mask(
-                &[(32, second_fourteen), (32, fourteen)],
-                fourteen | second_fourteen
-            ),
+            largest_cache_mask(&[(32, second_fourteen), (32, fourteen)], fourteen | second_fourteen, true),
             fourteen
         );
 
         let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
         let second_thirteen = thirteen << 16;
         assert_eq!(
-            largest_cache_mask(
-                &[(32, second_thirteen), (32, thirteen)],
-                thirteen | second_thirteen
-            ),
+            largest_cache_mask(&[(32, second_thirteen), (32, thirteen)], thirteen | second_thirteen, true),
             thirteen | second_thirteen
         );
     }
 
     #[test]
     fn unequal_l3_sizes_keep_the_largest_domain() {
-        let first = 0xffff;
-        let second = 0xffff_0000;
-        assert_eq!(
-            largest_cache_mask(&[(32, first), (96, second)], first | second),
-            second
-        );
+        // An X3D part: the stacked-cache CCD, in either mode.
+        for one_domain in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(32, FIRST), (96, SECOND)], FIRST | SECOND, one_domain),
+                SECOND
+            );
+        }
     }
 
     #[test]
     fn a_single_largest_l3_domain_keeps_existing_selection() {
         let larger_cache = 0x0fff;
         let smaller_cache = 0xffff_0000;
-        assert_eq!(
-            largest_cache_mask(
-                &[(96, larger_cache), (32, smaller_cache)],
-                larger_cache | smaller_cache
-            ),
-            larger_cache
-        );
+        for one_domain in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(96, larger_cache), (32, smaller_cache)], larger_cache | smaller_cache, one_domain),
+                larger_cache
+            );
+        }
     }
 
     #[test]
     fn selected_l3_mask_is_limited_to_the_fastest_class() {
         let first = 0xffff;
         let fastest = 0x00ff;
-        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest, false), fastest);
     }
 
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
-        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+        assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
     }
 
     #[test]
@@ -789,12 +862,16 @@ mod tests {
         let ccd0 = 0x0000_ffffu64;
         let ccd1 = 0xffff_0000u64;
         let allowed = ccd0 | ccd1;
-        let topo = better_and_slower_from(&cores, &[(32, ccd0), (32, ccd1)]);
+        // By default all of both CCDs (one CCD gave more long frames while streaming).
+        let topo = better_and_slower_from(&cores, &[(32, ccd0), (32, ccd1)], false);
+        assert_eq!(topo, Some((allowed, 0)));
+        // `LARP_CORES=ccd`: the first CCD.
+        let topo = better_and_slower_from(&cores, &[(32, ccd0), (32, ccd1)], true);
         assert_eq!(topo, Some((ccd0, 0)));
         assert_eq!(select_masks(allowed, topo, false), (Some(ccd0 as usize), None));
 
         // Asymmetric L3 dual-CCD X3D (uniform EfficiencyClass = 0, 96 MiB on CCD1, 32 MiB on CCD0).
-        let topo_x3d = better_and_slower_from(&cores, &[(32, ccd0), (96, ccd1)]);
+        let topo_x3d = better_and_slower_from(&cores, &[(32, ccd0), (96, ccd1)], false);
         assert_eq!(topo_x3d, Some((ccd1, 0)));
         assert_eq!(select_masks(allowed, topo_x3d, false), (Some(ccd1 as usize), None));
 
@@ -804,7 +881,7 @@ mod tests {
         hybrid.extend((16..24).map(|lp| (0u8, 1u64 << lp)));
         let p_cores = 0x0000_ffffu64;
         let e_cores = 0x00ff_0000u64;
-        let topo_hybrid = better_and_slower_from(&hybrid, &[(30, p_cores | e_cores)]);
+        let topo_hybrid = better_and_slower_from(&hybrid, &[(30, p_cores | e_cores)], false);
         assert_eq!(topo_hybrid, Some((p_cores, e_cores)));
         assert_eq!(
             select_masks(p_cores | e_cores, topo_hybrid, false),
@@ -821,7 +898,7 @@ mod tests {
         hybrid_4p8e.extend((8..16).map(|lp| (0u8, 1u64 << lp)));
         let p4 = 0x00ffu64;
         let e8 = 0xff00u64;
-        let topo_4p8e = better_and_slower_from(&hybrid_4p8e, &[(18, p4 | e8)]);
+        let topo_4p8e = better_and_slower_from(&hybrid_4p8e, &[(18, p4 | e8)], false);
         assert_eq!(topo_4p8e, Some((p4, e8)));
         assert_eq!(
             select_masks(p4 | e8, topo_4p8e, false),

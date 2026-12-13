@@ -888,7 +888,7 @@ mod tests {
             assert_eq!(overlay.shown, 1);
             assert_eq!(kept.borrow().len(), 4 + 1 + 4);
             list.Close().unwrap();
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            crate::paging::execute(&queue, &[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();
             let event = CreateEventW(None, false, false, None).unwrap();

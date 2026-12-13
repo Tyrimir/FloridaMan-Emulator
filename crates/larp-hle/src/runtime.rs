@@ -121,7 +121,13 @@ impl Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Saturating: `SizeMB * 1 MiB` wraps in u64 once SizeMB >= 2^44
+            // (for example 2^44 wraps to 0). Clamp overflowing manifests to
+            // the largest MiB-aligned value below u64::MAX.
+            storage_bytes: storage_mb
+                .unwrap_or(0_u64)
+                .checked_mul(1_u64 << 20)
+                .unwrap_or(u64::MAX & !((1_u64 << 20) - 1)),
         }
     }
 
@@ -136,10 +142,16 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// The achievement progress the title reported (`crate::achievements`):
+    /// beside the settings.
+    pub fn achievements_file(&self) -> PathBuf {
+        self.storage.with_file_name(crate::achievements::FILE)
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod title_id_tests {
     use super::*;
 
     /// A `TitleId` spelled with a `0x` prefix (or with spaces inside it) is
@@ -152,6 +164,9 @@ mod tests {
 
         let spaced = Title::from_manifest("<Game><TitleId>0x0000 1234</TitleId></Game>");
         assert_eq!(spaced.id, 0x1234);
+
+        let upper = Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>");
+        assert_eq!(upper.id, 0x1234);
 
         // A well-formed manifest is unchanged.
         let plain = Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>");
@@ -261,4 +276,50 @@ pub fn use_console_timers() {
     }
     // SAFETY: process-wide timer resolution request.
     unsafe { timeBeginPeriod(1) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_manifest_storage_mb_sane_values_unchanged() {
+        let manifest = "<Game><PersistentLocalStorage><SizeMB>2048</SizeMB></PersistentLocalStorage></Game>";
+        let title = Title::from_manifest(manifest);
+        assert_eq!(title.storage_bytes, 2048 * (1_u64 << 20));
+
+        let empty = "<Game></Game>";
+        assert_eq!(Title::from_manifest(empty).storage_bytes, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_overflow_saturates() {
+        const MAX_ALIGNED: u64 = 18_446_744_073_708_503_040; // 0xfffffffffff00000
+
+        // Highest non-overflowing value: (1 << 44) - 1.
+        let at_limit =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044415</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(at_limit).storage_bytes, MAX_ALIGNED);
+
+        // First overflowing value: 1 << 44 (wrapping `<< 20` produced 0).
+        let first_overflow =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044416</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(
+            Title::from_manifest(first_overflow).storage_bytes,
+            MAX_ALIGNED
+        );
+
+        // Value above the boundary: (1 << 44) + 1 (wrapping `<< 20` produced 1 MiB).
+        let above_overflow =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044417</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(
+            Title::from_manifest(above_overflow).storage_bytes,
+            MAX_ALIGNED
+        );
+
+        // u64::MAX also saturates to the largest MiB-aligned value.
+        let max_u64 =
+            "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(max_u64).storage_bytes, MAX_ALIGNED);
+    }
 }

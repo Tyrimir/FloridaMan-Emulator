@@ -248,7 +248,7 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
     match &inst.op {
         Op::Bin(op, _, _) => match m.types[inst.ty.0 as usize] {
             TypeDef::Float | TypeDef::Double => {
-                matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
             }
             TypeDef::Int(_) => {
                 matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)

@@ -458,6 +458,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() {
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
                 crate::host::settle_for_fence();
             }
         });
@@ -590,7 +591,7 @@ pub(crate) fn set(this: This, value: u64) {
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
-    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    crate::queue::release_held(crate::queue::Releaser::Fence);
     S_OK
 }
 

@@ -30,6 +30,7 @@ fn generates_and_removes_water_shader_interfaces() {
         ),
     ];
     for (name, hlsl) in replacements {
+        let hlsl = &opted_in(hlsl);
         let source = root.join(format!("{name}.hlsl"));
         let output = root.join("out.interface");
         let staged = sampler_interface::stage(&source, hlsl, &output).unwrap();
@@ -61,7 +62,7 @@ fn failed_rebuild_preserves_previous_dxil_and_interface() {
     std::fs::create_dir_all(&wide_dir).unwrap();
 
     let name = "926c46bab3b86bd6.compute";
-    let hlsl = include_str!("../../../shaders/replace/926c46bab3b86bd6.compute.hlsl");
+    let hlsl = &opted_in(include_str!("../../../shaders/replace/926c46bab3b86bd6.compute.hlsl"));
     let source = src_dir.join(format!("{name}.hlsl"));
     let out_iface = out_dir.join(format!("{name}.interface"));
     let out_std = out_dir.join(format!("{name}.dxil"));
@@ -88,7 +89,7 @@ fn failed_rebuild_preserves_previous_dxil_and_interface() {
 
     // Case 1: sampler s0 changes (0x92 -> 0x93), one variant compiles to `.part`, the other fails.
     let edited = hlsl.replacen("0x92, 0x00c00000, 0x14000000, 0", "0x93, 0x00c00000, 0x14000000, 0", 1);
-    assert_ne!(edited, hlsl);
+    assert_ne!(&edited, hlsl);
     let staged_edit = sampler_interface::stage(&source, &edited, &out_iface).unwrap();
     std::fs::write(&part_std, b"new-std-dxil").unwrap();
     assert_eq!(std::fs::read_to_string(&out_iface).unwrap(), original_iface);
@@ -105,7 +106,7 @@ fn failed_rebuild_preserves_previous_dxil_and_interface() {
 
     // Case 2: opt-in marker is removed and rebuild fails — previous interface and DXIL remain intact.
     let without_opt_in = hlsl.replace("// larp: generate sampler interface", "");
-    assert_ne!(without_opt_in, hlsl);
+    assert_ne!(&without_opt_in, hlsl);
     let staged_remove = sampler_interface::stage(&source, &without_opt_in, &out_iface).unwrap();
     std::fs::write(&part_std, b"new-std-dxil-2").unwrap();
     assert!(out_iface.exists(), "staging removal must not delete the interface before compile finishes");
@@ -137,4 +138,10 @@ fn failed_rebuild_preserves_previous_dxil_and_interface() {
     assert!(!part_std.exists() && !part_wide.exists() && !part_iface.exists());
 
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The water shaders ship a handwritten `.interface` now, so they no longer carry the
+/// generator's opt-in: the tests put it back before their sampler declarations.
+fn opted_in(hlsl: &str) -> String {
+    hlsl.replacen("SamplerState ", "// larp: generate sampler interface\nSamplerState ", 1)
 }

@@ -18,9 +18,124 @@ mod fields;
 mod opcodes;
 mod sp3;
 
-pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
+pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, SmallOps, Valu};
 
 use crate::ShaderError;
+
+/// Inline buffer for the dwords of a machine (or synthetic) instruction,
+/// avoiding a heap `Vec` allocation per decoded instruction.
+#[derive(Clone, Copy)]
+pub struct Words {
+    data: [u32; 6],
+    len: u8,
+}
+
+impl Words {
+    /// The most dwords an instruction takes.
+    pub const MAX: usize = 6;
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { data: [0; 6], len: 0 }
+    }
+
+    #[inline]
+    pub fn from_slice(words: &[u32]) -> Self {
+        assert!(words.len() <= 6, "instruction exceeds 6 dwords: {}", words.len());
+        let mut out = Self::empty();
+        out.data[..words.len()].copy_from_slice(words);
+        out.len = words.len() as u8;
+        out
+    }
+
+    #[inline]
+    pub fn push(&mut self, word: u32) {
+        let idx = usize::from(self.len);
+        assert!(idx < 6, "instruction exceeds 6 dwords");
+        self.data[idx] = word;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u32] {
+        let len = usize::from(self.len);
+        &mut self.data[..len]
+    }
+}
+
+impl Default for Words {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for Words {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u32] {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq for Words {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Words {}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl From<&[u32]> for Words {
+    #[inline]
+    fn from(words: &[u32]) -> Self {
+        Self::from_slice(words)
+    }
+}
+
+impl<const N: usize> From<[u32; N]> for Words {
+    #[inline]
+    fn from(words: [u32; N]) -> Self {
+        Self::from_slice(&words)
+    }
+}
+
+impl<'a> IntoIterator for &'a Words {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl IntoIterator for Words {
+    type Item = u32;
+    type IntoIter = std::iter::Take<std::array::IntoIter<u32, 6>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.into_iter().take(usize::from(self.len))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
@@ -46,48 +161,6 @@ pub enum Encoding {
     Scratch,
 }
 
-/// The dwords of one instruction, inline: at most [`Words::MAX`], the
-/// longest encoding the ISA has (a MIMG with three extra address dwords).
-///
-/// An IR keeps one per instruction for as long as the program lives, so a
-/// heap block each was allocator traffic and scattered memory in the
-/// middle of `ir::build` (measured by `benchmark_decode_and_ir_build`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Words {
-    len: u8,
-    data: [u32; 6],
-}
-
-impl Words {
-    /// The most dwords an instruction takes.
-    pub const MAX: usize = 6;
-
-    /// `words`, at most [`Words::MAX`] of them (every caller is bounded by
-    /// an encoding's length). A longer slice is a caller bug: it panics
-    /// instead of quietly dropping the tail, so a release build cannot turn
-    /// it into a corrupted instruction. The constructor stays inside the
-    /// crate, the only place that encodes instructions.
-    pub(crate) fn new(words: &[u32]) -> Self {
-        let n = words.len();
-        assert!(
-            n <= Self::MAX,
-            "an instruction of more than {} dwords",
-            Self::MAX
-        );
-        let mut data = [0; Self::MAX];
-        data[..n].copy_from_slice(words);
-        Self { len: n as u8, data }
-    }
-}
-
-impl std::ops::Deref for Words {
-    type Target = [u32];
-
-    fn deref(&self) -> &[u32] {
-        &self.data[..usize::from(self.len)]
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -104,6 +177,14 @@ impl Instruction {
         name(self.encoding, self.opcode)
     }
 }
+
+/// The bits selected by a SOPK hardware-register operand for HW_REG_MODE.
+pub(crate) fn mode_bits(imm: u16) -> Option<std::ops::Range<u16>> {
+    let first = imm >> 6 & 31;
+    (imm & 63 == 1).then_some(first..first + (imm >> 11) + 1)
+}
+
+pub(crate) const MODE_IEEE: u16 = 9;
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
@@ -168,11 +249,12 @@ fn walk_code(
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    let mut slot = vec![u32::MAX; words];
+    // Grow the index as control flow reaches new offsets. Input may include an unused tail.
+    let mut slot = Vec::with_capacity(words.min(8192));
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || slot[offset / 4] == u32::MAX {
+        while slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
@@ -184,7 +266,16 @@ fn walk_code(
             if stop(&inst, flow) {
                 return Ok(list);
             }
-            slot[offset / 4] = list.len() as u32;
+            let index = offset / 4;
+            if index == slot.len() {
+                slot.push(list.len() as u32);
+            } else {
+                if index > slot.len() {
+                    // A jump grows the index through its target in a single reservation.
+                    slot.resize(index + 1, u32::MAX);
+                }
+                slot[index] = list.len() as u32;
+            }
             list.push(inst);
             match flow {
                 Flow::Next => offset = next,
@@ -393,15 +484,15 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
-    let mut dwords = [0u32; Words::MAX];
-    for (i, w) in dwords.iter_mut().take(len).enumerate() {
-        *w = word(i)?;
+    let mut words = Words::empty();
+    for i in 0..len {
+        words.push(word(i)?);
     }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: Words::new(&dwords[..len]),
+        words,
     })
 }
 
@@ -632,14 +723,30 @@ mod tests {
     #[test]
     fn words_hold_the_longest_encoding_whole() {
         let data = [1, 2, 3, 4, 5, 6];
-        assert_eq!(&*Words::new(&data), &data[..]);
+        assert_eq!(&*Words::from_slice(&data), &data[..]);
     }
 
     #[test]
-    #[should_panic(expected = "an instruction of more than 6 dwords")]
+    #[should_panic(expected = "instruction exceeds 6 dwords")]
     fn words_refuse_an_overlength_instruction() {
         let data = [0; Words::MAX + 1];
-        let _ = Words::new(&data);
+        let _ = Words::from_slice(&data);
+    }
+
+    #[test]
+    fn inline_words_and_small_ops_preserve_capacity_and_equality() {
+        let mut w = Words::from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(w.len(), 5);
+        w.push(6);
+        assert_eq!(&*w, &[1, 2, 3, 4, 5, 6]);
+        let mut a = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7)]);
+        a.push(Operand::Vector { reg: 2, dwords: 1 });
+        let mut b = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7), Operand::Vector { reg: 2, dwords: 1 }, Operand::Const(200)]);
+        b.as_mut_slice();
+        let mut c = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7)]);
+        c.push(Operand::Vector { reg: 2, dwords: 1 });
+        assert_eq!(a, c);
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -710,6 +817,29 @@ mod tests {
         ]);
         assert!(decode(&overlap).is_err());
         assert_eq!(scan_features(&overlap), CodeFeatures::ALL);
+    }
+
+    #[test]
+    fn decode_fills_reachable_holes_and_ignores_a_trailing_payload() {
+        // Jump ahead, then branch back into a gap. The back edge to the first
+        // instruction must terminate, and the unreachable middle stays absent.
+        let mut words = vec![0u32; 4099];
+        words[0] = 0xbf82_0fff; // s_branch to word 4096
+        words[2] = 0xbf82_fffd; // s_branch to word 0
+        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
+        words[4097] = 0xbf81_0000; // s_endpgm
+        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(
+            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
+            [0, 8, 16384, 16388]
+        );
+        code.resize(code.len() + 32 * 1024, 0xff);
+        assert_eq!(decode(&code).unwrap(), decoded);
+        assert_eq!(
+            scan_features(&code),
+            CodeFeatures { backward_branch: true, ..CodeFeatures::default() }
+        );
     }
 
     #[test]

@@ -57,7 +57,7 @@
 //! The table holds offsets in the program's code and small constants read from it, as
 //! [`crate::emit`]'s rules by hash do; the comments say in words what the code does.
 
-use crate::gfx10::{Encoding, Instruction, Words};
+use crate::gfx10::{Encoding, Instruction};
 use crate::ir::{EXEC, Inst, Program, Reg};
 
 mod plan;
@@ -67,10 +67,15 @@ pub(crate) use plan::note;
 /// [`TABLE`] and every check passes; non-listed programs return `None` before
 /// entering [`plan`].
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
-    if !listed(super::by_hash::hash(c)) {
+    substituted_hashed(super::by_hash::hash(c), native, p)
+}
+
+/// [`substituted`] for a container whose [`super::by_hash::hash`] is `hash`.
+pub(super) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+    if !listed(hash) {
         return None;
     }
-    plan::substituted(c, native, p)
+    plan::substituted(hash, native, p)
 }
 
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
@@ -618,7 +623,7 @@ impl Synthetic {
             offset,
             encoding: Encoding::Vop1,
             opcode: 0,
-            words: Words::new(&[VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)]),
+            words: crate::gfx10::Words::from([VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)]),
         }
     }
 

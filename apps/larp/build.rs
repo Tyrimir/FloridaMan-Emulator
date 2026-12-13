@@ -89,7 +89,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
-    replacements();
+    let built = replacements();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    std::fs::write(out.join("shader-replacements.txt"), built.join("\n")).expect("write replacement filenames");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -181,7 +183,7 @@ fn compile(
     vignette_off: bool,
 ) -> Result<(), String> {
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-enable-16bit-types", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -216,7 +218,7 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
-fn replacements() {
+fn replacements() -> Vec<String> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -260,8 +262,10 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
-    // The compiler is an input like an include: an output older than the
-    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    // The compiler and this build script are inputs like an include: an output
+    // older than either is rebuilt, so a dxc or compile-flag update does not keep
+    // stale DXIL.
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     if compiler.is_file() {
         include = include.max(modified(&compiler));
     }
@@ -271,6 +275,7 @@ fn replacements() {
         failed: AtomicBool,
     }
     let mut failed: Vec<String> = Vec::new();
+    let mut built = Vec::new();
     let mut pending: Vec<Replacement> = Vec::new();
     let mut jobs: Vec<(usize, &Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
 
@@ -308,6 +313,7 @@ fn replacements() {
             }
             continue;
         }
+        built.push(format!("{name}.dxil"));
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let interface = match sampler_interface::stage(path, &source, &out.join(format!("{name}.interface"))) {
             Ok(staged) => staged,
@@ -322,7 +328,9 @@ fn replacements() {
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         // A source that can leave out the vignette (`LARP_VIGNETTE_OFF`) is built a second time
         // into `no-vignette`, which the layer picks with `LARP_VIGNETTE=0`.
-        let has_vignette_switch = source.contains("LARP_VIGNETTE_OFF");
+        let has_vignette_switch = shader_sources::mentions(&source, &sources, "LARP_VIGNETTE_OFF", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
         let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
         ]
@@ -393,4 +401,5 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    built
 }
